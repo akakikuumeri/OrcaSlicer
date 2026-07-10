@@ -3568,8 +3568,6 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         er.width_scale  = 1.0f;
         er.height_scale = 1.0f;
 
-        rm.style = libvgcode::ERetractMarkerStyle::LayerCake;
-
         float marker_size = rm.size_factor;
         if (imgui.slider_float(into_u8(_u8L("Option marker size")).c_str(), &marker_size, 0.25f, 8.0f, "%.2f")) {
             snap_scale_to_one(marker_size);

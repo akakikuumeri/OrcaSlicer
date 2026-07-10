@@ -86,7 +86,7 @@ struct ExtrusionRenderSettings
     float cap_radius_scale{ 1.0f }; // AABB raymarch padding only; does not change bead width.
     float width_scale{ 1.0f };
     float height_scale{ 1.0f };
-    EExtrusionCrossSection cross_section{ EExtrusionCrossSection::Oval };
+    EExtrusionCrossSection cross_section{ EExtrusionCrossSection::Squeeze };
     // Rectangle only: 0 = sharp rim, 1 = max 45° rim chamfer (fraction of min half-extent).
     float rect_chamfer{ 0.35f };
     // Phong terms (tuned for matte filament look)

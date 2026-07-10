@@ -10,6 +10,9 @@ uniform float z_near;
 uniform float z_far;
 uniform float ao_intensity;
 uniform int is_ortho;
+// Pixels per world mm at the target plane — keeps the AO kernel a fixed
+// world size so the effect is stable across zoom levels.
+uniform float px_per_mm;
 
 in vec2 tex_coord;
 out vec4 frag_color;
@@ -41,6 +44,11 @@ void main()
         return;
     }
 
+    // Kernel radius fixed in world units (~1 bead), clamped to a sane pixel
+    // range — a fixed pixel radius spans many mm when zoomed out and blankets
+    // everything in occlusion.
+    float radius = (px_per_mm > 0.0) ? clamp(0.55 * px_per_mm, 2.0, 20.0) : 4.0;
+
     // Absolute mm-scale thresholds (works for both ortho and perspective).
     float bead_eps = 0.08; // ~layer height / 2
     float dx = abs(depth_c - sample_depth(tex_coord + vec2(inv_tex_size.x * 2.0, 0.0)));
@@ -50,8 +58,6 @@ void main()
         frag_color = vec4(base, 1.0);
         return;
     }
-
-    int radius = 4;
     const ivec2 offsets[12] = ivec2[](
         ivec2( 1,  0), ivec2(-1,  0), ivec2( 0,  1), ivec2( 0, -1),
         ivec2( 2,  0), ivec2(-2,  0), ivec2( 0,  2), ivec2( 0, -2),
@@ -64,12 +70,16 @@ void main()
     float thresh_max = bead_eps * 3.0;
 
     for (int i = 0; i < 12; ++i) {
-        vec2 uv = tex_coord + vec2(offsets[i]) * inv_tex_size * float(radius);
+        vec2 uv = tex_coord + vec2(offsets[i]) * inv_tex_size * radius;
         if (uv.x < 0.001 || uv.y < 0.001 || uv.x > 0.999 || uv.y > 0.999)
             continue;
 
         float diff = depth_c - sample_depth(uv);
         if (diff <= thresh_min)
+            continue;
+        // Disocclusion: a sample far behind is a different surface, not a
+        // nearby occluder — counting it darkens everything when zoomed out.
+        if (diff > thresh_max * 2.0)
             continue;
 
         float w = clamp((diff - thresh_min) / (thresh_max - thresh_min), 0.0, 1.0);

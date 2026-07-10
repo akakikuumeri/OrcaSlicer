@@ -10,6 +10,9 @@ uniform float z_near;
 uniform float z_far;
 uniform float ao_intensity;
 uniform int is_ortho;
+// Pixels per world mm at the target plane — keeps the AO kernel a fixed
+// world size so the effect is stable across zoom levels.
+uniform float px_per_mm;
 
 varying vec2 tex_coord;
 
@@ -38,6 +41,11 @@ void main()
         return;
     }
 
+    // Kernel radius fixed in world units (~1 bead), clamped to a sane pixel
+    // range — a fixed pixel radius spans many mm when zoomed out and blankets
+    // everything in occlusion.
+    float radius = (px_per_mm > 0.0) ? clamp(0.55 * px_per_mm, 2.0, 20.0) : 4.0;
+
     float bead_eps = 0.08;
     float dx = abs(depth_c - sample_depth(tex_coord + vec2(inv_tex_size.x * 2.0, 0.0)));
     float dy = abs(depth_c - sample_depth(tex_coord + vec2(0.0, inv_tex_size.y * 2.0)));
@@ -46,8 +54,6 @@ void main()
         gl_FragColor = vec4(base, 1.0);
         return;
     }
-
-    float radius = 4.0;
     vec2 offsets[12];
     offsets[0] = vec2( 1.0,  0.0);
     offsets[1] = vec2(-1.0,  0.0);
@@ -74,6 +80,10 @@ void main()
 
         float diff = depth_c - sample_depth(uv);
         if (diff <= thresh_min)
+            continue;
+        // Disocclusion: a sample far behind is a different surface, not a
+        // nearby occluder — counting it darkens everything when zoomed out.
+        if (diff > thresh_max * 2.0)
             continue;
 
         float w = clamp((diff - thresh_min) / (thresh_max - thresh_min), 0.0, 1.0);

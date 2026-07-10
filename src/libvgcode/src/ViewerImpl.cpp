@@ -1057,9 +1057,6 @@ static bool hwa_hanging_circle(const Vec4& hwa)
 static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, float travels_radius, float wipes_radius, BitSet<>& valid_lines_bitset,
     std::vector<Vec4>* positions = nullptr, std::vector<Vec4>* heights_widths_angles = nullptr, bool update_bitset = false) {
   static constexpr const Vec3 ZERO = { 0.0f, 0.0f, 0.0f };
-    // Tiny within-layer world-Z lift so coplanar overlaps resolve to later print order.
-    // Linear in print index across the layer; keep small (~0.01 mm max on a 0.2 mm bead).
-    static constexpr float LAYER_ORDER_Z_FRAC = 0.05f;
     if (positions == nullptr && heights_widths_angles == nullptr)
         return;
     if (vertices.empty())
@@ -1071,20 +1068,6 @@ static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, floa
         positions->reserve(vertices.size());
     if (heights_widths_angles != nullptr)
         heights_widths_angles->reserve(vertices.size());
-
-    // Layer id is sequential and vertices arrive layer-by-layer; cache first index
-    // so we can ramp the epsilon by print order within each layer.
-    uint32_t max_layer_id = 0;
-    for (const PathVertex& v : vertices)
-        max_layer_id = std::max(max_layer_id, v.layer_id);
-    std::vector<uint32_t> layer_first(max_layer_id + 1, std::numeric_limits<uint32_t>::max());
-    std::vector<uint32_t> layer_last(max_layer_id + 1, 0);
-    for (size_t i = 0; i < vertices.size(); ++i) {
-        const uint32_t lid = vertices[i].layer_id;
-        if (layer_first[lid] == std::numeric_limits<uint32_t>::max())
-            layer_first[lid] = static_cast<uint32_t>(i);
-        layer_last[lid] = static_cast<uint32_t>(i);
-    }
 
     float cumulative_path_mm = 0.0f;
     for (size_t i = 0; i < vertices.size(); ++i) {
@@ -1107,16 +1090,7 @@ static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, floa
                 valid_lines_bitset.reset(i);
         }
 
-        float layer_order_z = 0.0f;
-        if (move_type == EMoveType::Extrude && v.height > 0.0f) {
-            const uint32_t lid = v.layer_id;
-            const uint32_t first = layer_first[lid];
-            const uint32_t last = layer_last[lid];
-            const float span = float(last - first);
-            const float t = (span > 0.0f) ? float(i - first) / span : 0.0f;
-            layer_order_z = t * LAYER_ORDER_Z_FRAC * v.height;
-        }
-        
+
         if (positions != nullptr) {
             float path_mm = 0.0f;
             if (move_type == EMoveType::Extrude) {
@@ -1133,8 +1107,6 @@ static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, floa
             if (move_type == EMoveType::Extrude) {
                 // push down extrusion vertices by half height to render them at the right z
                 position[2] -= 0.5f * v.height;
-                // epsilon lift for later same-layer segments (coplanar top tie-break)
-                position[2] += layer_order_z;
             }
             positions->emplace_back(position);
         }
@@ -1362,11 +1334,16 @@ void ViewerImpl::update_enabled_entities()
             --range[0];
     }
 
-    auto emit_chunk = [&](uint32_t start, uint32_t count, uint32_t chunk_id, uint32_t color_vertex) {
+    // ext_bits: bit 0 = the polyline continues before this chunk, bit 1 = after.
+    // The shader unions one neighbor edge per set bit into the chunk SDF (the
+    // AABB stays core-sized): both chunks sharing a junction then render the
+    // IDENTICAL union surface there, so the overlapping end caps cannot
+    // z-fight, and the elbow blends smoothly even across chunk splits.
+    auto emit_chunk = [&](uint32_t start, uint32_t count, uint32_t ext_bits, uint32_t color_vertex) {
         if (count < 2 || start + count > m_positions_cpu.size())
             return;
         const uint32_t flags = color_vertex << 1u;
-        enabled_chunks.push_back({ start, count, chunk_id, flags });
+        enabled_chunks.push_back({ start, count, ext_bits, flags });
     };
 
     // Collect drawable edge starts using the same rules as the legacy per-segment path.
@@ -1444,7 +1421,6 @@ void ViewerImpl::update_enabled_entities()
         return true;
     };
 
-    uint32_t chunk_id = 0;
     for (size_t e = 0; e < edge_starts.size(); ++e) {
         const uint32_t start = edge_starts[e].idx;
         uint32_t count = 2;
@@ -1457,7 +1433,23 @@ void ViewerImpl::update_enabled_entities()
             ++e;
         }
 
-        emit_chunk(start, count, chunk_id++, start);
+        uint32_t ext_bits = 0;
+        const PathVertex& sv = m_vertices[start];
+        const uint32_t last_v = start + count - 1;
+        if (sv.is_extrusion()) {
+            if (extrusion_polyline_continues(start, m_vertices, m_valid_lines_bitset))
+                ext_bits |= 1u;
+            if (last_v + 1 < m_vertices.size() && m_vertices[last_v + 1].type == EMoveType::Extrude &&
+                extrusion_polyline_continues(last_v + 1, m_vertices, m_valid_lines_bitset))
+                ext_bits |= 2u;
+        }
+        else {
+            if (start > 0 && m_vertices[start - 1].type == sv.type && m_valid_lines_bitset[start - 1])
+                ext_bits |= 1u;
+            if (last_v + 1 < m_vertices.size() && m_vertices[last_v + 1].type == sv.type && m_valid_lines_bitset[last_v])
+                ext_bits |= 2u;
+        }
+        emit_chunk(start, count, ext_bits, start);
     }
 
 #ifdef ENABLE_OPENGL_ES
@@ -1537,6 +1529,59 @@ void ViewerImpl::update_colors_texture()
 }
 
 
+// Color-keyed dither tie-break: within each layer, every distinct rendered
+// color gets a small extra Z lift, in order of first appearance (≈ print
+// order). Same-color overlaps stay exactly coincident, so their z-fighting is
+// invisible; different-color overlaps resolve to the later color on top
+// instead of shimmering. Re-baked whenever vertex colors change (view mode).
+void ViewerImpl::update_color_order_lifts()
+{
+    static constexpr float LIFT_FRAC      = 0.05f; // of bead height per color step
+    static constexpr int   MAX_LIFT_STEPS = 5;     // cap the total at 25 %
+
+    if (m_vertices.empty() || m_positions_cpu.size() != m_vertices.size())
+        return;
+
+    std::vector<Vec4> lifted = m_positions_cpu;
+    uint32_t curr_layer = std::numeric_limits<uint32_t>::max();
+    std::vector<float> layer_colors; // distinct colors, first-seen order
+    for (size_t i = 0; i < m_vertices.size(); ++i) {
+        const PathVertex& v = m_vertices[i];
+        if (v.type != EMoveType::Extrude || v.height <= 0.0f)
+            continue;
+        if (v.layer_id != curr_layer) {
+            curr_layer = v.layer_id;
+            layer_colors.clear();
+        }
+        const float color = m_vertices_colors[i];
+        int idx = -1;
+        for (size_t c = 0; c < layer_colors.size(); ++c) {
+            if (layer_colors[c] == color) {
+                idx = static_cast<int>(c);
+                break;
+            }
+        }
+        if (idx < 0) {
+            idx = static_cast<int>(layer_colors.size());
+            layer_colors.push_back(color);
+        }
+        const int steps = std::min(idx, MAX_LIFT_STEPS);
+        if (steps > 0)
+            lifted[i][2] += static_cast<float>(steps) * LIFT_FRAC * v.height;
+    }
+
+#ifdef ENABLE_OPENGL_ES
+    m_texture_data.set_positions(lifted);
+#else
+    if (m_positions_buf_id == 0)
+        return;
+    m_positions_tex_size = lifted.size() * sizeof(Vec4);
+    glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_positions_buf_id));
+    glsafe(glBufferData(GL_TEXTURE_BUFFER, lifted.size() * sizeof(Vec4), lifted.data(), GL_STATIC_DRAW));
+    glsafe(glBindBuffer(GL_TEXTURE_BUFFER, 0));
+#endif // ENABLE_OPENGL_ES
+}
+
 void ViewerImpl::update_colors()
 {
 
@@ -1560,8 +1605,9 @@ void ViewerImpl::update_colors()
     // the "normal" color on every slider move.
     for (size_t i = 0; i < m_vertices.size(); ++i)
         m_vertices_colors[i] = encode_color(get_vertex_color(m_vertices[i]));
-    
+
     update_colors_texture();
+    update_color_order_lifts();
     m_settings.update_colors = false;
 }
 
@@ -2281,12 +2327,14 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     if (m_uni_segments_ray_steps_id != -1)
         glsafe(glUniform1i(m_uni_segments_ray_steps_id, ray_steps));
 
-    // Raymarch AABBs: draw back faces only → ~1 fragment/pixel and works when
-    // the camera is inside a proxy box (front-face-only would go blank).
+    // Raymarch AABBs: draw front faces → rasterized depth is the ray entry
+    // point, so the conservative-depth declaration (depth_greater) lets the
+    // GPU early-Z-cull boxes hidden behind already-drawn geometry. The vertex
+    // shader mirrors the cube when the camera is inside a proxy box.
     GLint curr_cull_face_mode = GL_BACK;
     glsafe(glGetIntegerv(GL_CULL_FACE_MODE, &curr_cull_face_mode));
     glsafe(glEnable(GL_CULL_FACE));
-    glsafe(glCullFace(GL_FRONT));
+    glsafe(glCullFace(GL_BACK));
 
 #ifdef ENABLE_OPENGL_ES
     int curr_bound_texture = 0;

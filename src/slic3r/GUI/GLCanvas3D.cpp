@@ -1231,10 +1231,6 @@ GLCanvas3D::~GLCanvas3D()
             glsafe(::glDeleteTextures(1, &m_ssao_depth_texture_id));
             m_ssao_depth_texture_id = 0;
         }
-        if (m_toolpath_ssao_fbo != 0) {
-            glsafe(::glDeleteFramebuffers(1, &m_toolpath_ssao_fbo));
-            m_toolpath_ssao_fbo = 0;
-        }
         m_plate_shadow_mask.reset();
     }
     m_plate_shadow_mask_key.clear();
@@ -7815,38 +7811,25 @@ void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int hei
 
     if (m_ssao_texture_size[0] != width || m_ssao_texture_size[1] != height) {
         glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
-        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
+        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
         glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_depth_texture_id));
-        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, width, height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr));
+        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, width, height, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr));
         m_ssao_texture_size = { { width, height } };
-
-        if (m_toolpath_ssao_fbo != 0) {
-            glsafe(::glDeleteFramebuffers(1, &m_toolpath_ssao_fbo));
-            m_toolpath_ssao_fbo = 0;
-        }
     }
 
-    if (m_toolpath_ssao_fbo == 0) {
-        glsafe(::glGenFramebuffers(1, &m_toolpath_ssao_fbo));
-        glsafe(::glBindFramebuffer(GL_FRAMEBUFFER, m_toolpath_ssao_fbo));
-        glsafe(::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_ssao_color_texture_id, 0));
-        glsafe(::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, m_ssao_depth_texture_id, 0));
-        glsafe(::glBindFramebuffer(GL_FRAMEBUFFER, 0));
-    }
-
-    glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, 0));
-    glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_toolpath_ssao_fbo));
-    glsafe(::glBlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
-        0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
-        GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
-    glsafe(::glBindFramebuffer(GL_FRAMEBUFFER, 0));
+    // Grab the scene via glCopyTexSubImage2D (like _render_ssao_pass):
+    // glBlitFramebuffer with GL_DEPTH_BUFFER_BIT requires identical depth
+    // formats and fails against the window's packed depth-stencil buffer.
+    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
+    glsafe(::glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_depth_texture_id));
+    glsafe(::glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height));
 
     const Camera& camera = wxGetApp().plater()->get_camera();
     const float ao_intensity = m_gcode_viewer.get_extrusion_render_settings().ssao_intensity;
 
     glsafe(::glDisable(GL_DEPTH_TEST));
     glsafe(::glDisable(GL_BLEND));
-    glsafe(::glClear(GL_COLOR_BUFFER_BIT));
 
     shader->start_using();
     shader->set_uniform("view_model_matrix", Transform3d::Identity());
@@ -7859,6 +7842,9 @@ void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int hei
     shader->set_uniform("ao_intensity", ao_intensity);
     // Preview is usually orthographic; perspective depth linearization is wrong there.
     shader->set_uniform("is_ortho", camera.get_type() == Camera::EType::Ortho ? 1 : 0);
+    // Same convention as GCodeViewer: viewport px / near-plane width.
+    const double near_w = camera.get_near_width();
+    shader->set_uniform("px_per_mm", (near_w > 1e-9) ? static_cast<float>(static_cast<double>(width) / near_w) : 0.0f);
 
     glsafe(::glActiveTexture(GL_TEXTURE0));
     glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));

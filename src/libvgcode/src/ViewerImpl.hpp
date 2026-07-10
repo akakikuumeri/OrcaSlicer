@@ -66,6 +66,11 @@ public:
     //
     void update_colors();
     void update_colors_texture();
+    //
+    // Re-bake vertex Z lifts that tie-break dithering between overlapping
+    // extrusions of different rendered colors (see implementation comment)
+    //
+    void update_color_order_lifts();
 
     //
     // Render the toolpaths
