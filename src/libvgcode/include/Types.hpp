@@ -61,6 +61,71 @@ using Color = std::array<uint8_t, 3>;
 using Palette = std::vector<Color>;
 
 //
+// Cross-section profile for extrusion SDF rendering.
+// Oval ≈ world-fixed ellipsoid; Squeeze ≈ stadium of revolution (pill);
+// Rectangle ≈ solid of revolution of a rectangle with optional 45° rim chamfer.
+//
+enum class EExtrusionCrossSection : uint8_t
+{
+    Oval = 0,
+    Squeeze = 1,
+    Rectangle = 2,
+};
+
+//
+// Toolpath extrusion rendering appearance (preview).
+// Polyline chunks raymarched as unified SDF unions (up to 24 verts/chunk).
+//
+struct ExtrusionRenderSettings
+{
+    // Maps to SDF raymarch step budget (higher = smoother silhouette, more GPU).
+    int   raymarch_steps{ 16 };
+    // Max vertices per polyline chunk (2 = one edge, 24 = shader hard cap).
+    // Changing this rebuilds the GPU chunk list (cheap CPU pass, not every frame).
+    int   max_chunk_vertices{ 24 };
+    float cap_radius_scale{ 1.0f }; // AABB raymarch padding only; does not change bead width.
+    float width_scale{ 1.0f };
+    float height_scale{ 1.0f };
+    EExtrusionCrossSection cross_section{ EExtrusionCrossSection::Oval };
+    // Rectangle only: 0 = sharp rim, 1 = max 45° rim chamfer (fraction of min half-extent).
+    float rect_chamfer{ 0.35f };
+    // Phong terms (tuned for matte filament look)
+    float ambient{ 0.15f };
+    float diffuse{ 0.65f };
+    float specular{ 0.15f };
+    float shininess{ 4.0f };
+    // Extra fill light from below / behind (0 = off)
+    float backlight{ 0.35f };
+    // Fresnel-ish rim / edge light (0 = off)
+    float rim{ 0.35f };
+    // Realistic View-style circular window / porthole reflection highlight
+    bool  window_reflection{ true };
+    // Screen-space LOD: when estimated bead width in pixels is below this, use a
+    // cheaper raymarch (fewer steps). 0 = disabled. Does not drop shading.
+    float lod_min_bead_px{ 0.0f };
+    // Screen-space ambient occlusion (preview post-process)
+    bool  ssao_enabled{ false };
+    float ssao_intensity{ 0.55f };
+};
+
+//
+// Option marker shape (preview) — applies to all legend markers
+// (retract, unretract, seam, tool change, etc.).
+// RadishDrop = squished Hershey's-drop / onion bulb on the layer (z=0..1) plus thin
+// antenna to z≈2 (one layer tall). Z/XY scale with layer height in the options shader.
+//
+enum class ERetractMarkerStyle : uint8_t
+{
+    RadishDrop = 0,
+};
+
+struct RetractMarkerSettings
+{
+    ERetractMarkerStyle style{ ERetractMarkerStyle::RadishDrop };
+    float size_factor{ 1.0f };
+};
+
+//
 // Axis aligned box in 3 dimensions
 // [0] -> { min_x, min_y, min_z }
 // [1] -> { max_x, max_y, max_z }

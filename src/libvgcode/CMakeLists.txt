@@ -37,6 +37,8 @@ set(LIBVGCODE_SOURCES
 	src/OpenGLUtils.cpp
 	src/OptionTemplate.hpp
 	src/OptionTemplate.cpp
+	src/RetractOptionTemplate.hpp
+	src/RetractOptionTemplate.cpp
 	src/PathVertex.cpp
 	src/Range.hpp
 	src/Range.cpp

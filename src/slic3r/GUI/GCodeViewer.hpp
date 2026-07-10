@@ -332,6 +332,7 @@ public:
     }
 
     libvgcode::EViewType get_view_type() const { return m_viewer.get_view_type(); }
+    const libvgcode::ExtrusionRenderSettings& get_extrusion_render_settings() const { return m_viewer.get_extrusion_render_settings(); }
 
     void set_layers_z_range(const std::array<unsigned int, 2>& layers_z_range);
 

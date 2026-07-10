@@ -9,6 +9,10 @@
 
 namespace libvgcode {
 
+//
+// Unit cube used as a per-chunk AABB proxy for SDF capsule raymarching.
+// The vertex shader expands each instance to bound one polyline chunk.
+//
 class SegmentTemplate
 {
 public:
@@ -19,30 +23,16 @@ public:
     SegmentTemplate& operator = (const SegmentTemplate& other) = delete;
     SegmentTemplate& operator = (SegmentTemplate&& other) = delete;
 
-    //
-    // Initialize gpu buffers.
-    //
     void init();
-    //
-    // Release gpu buffers.
-    //
     void shutdown();
     void render(size_t count);
 
-    //
-    // Return the size of the data sent to gpu, in bytes.
-    //
     size_t size_in_bytes_gpu() const { return m_size_in_bytes_gpu; }
 
 private:
-    //
-    // gpu buffers ids.
-    //
     unsigned int m_vao_id{ 0 };
     unsigned int m_vbo_id{ 0 };
-    //
-    // Size of the data sent to gpu, in bytes.
-    //
+    int m_vertex_count{ 0 };
     size_t m_size_in_bytes_gpu{ 0 };
 };
 

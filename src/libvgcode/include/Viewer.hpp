@@ -107,6 +107,20 @@ public:
     //
     void toggle_extrusion_role_visibility(EGCodeExtrusionRole role);
     //
+    // Extrusion line appearance (SDF tube cross-section, scale, Phong shading).
+    //
+    const ExtrusionRenderSettings& get_extrusion_render_settings() const;
+    void set_extrusion_render_settings(const ExtrusionRenderSettings& settings);
+    //
+    // Screen scale for LOD (pixels per world millimetre). Updated each frame from the camera.
+    //
+    void set_screen_px_per_mm(float px_per_mm);
+    //
+    // Option marker appearance (layer cake, size factor).
+    //
+    const RetractMarkerSettings& get_retract_marker_settings() const;
+    void set_retract_marker_settings(const RetractMarkerSettings& settings);
+    //
     // Return the color used to render the given extrusion rols.
     //
     const Color& get_extrusion_role_color(EGCodeExtrusionRole role) const;

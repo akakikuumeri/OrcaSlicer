@@ -9,6 +9,8 @@
 #include <string_view>
 using namespace std::literals;
 
+#include <boost/log/trivial.hpp>
+
 #include <glad/gl.h>
 
 namespace Slic3r {
@@ -27,6 +29,15 @@ std::pair<bool, std::string> GLShadersManager::init()
             return false;
         }
         return true;
+    };
+
+    auto append_optional_shader = [this](const std::string& name, const GLShaderProgram::ShaderFilenames& filenames,
+        const std::initializer_list<std::string_view> &defines = {}) {
+        m_shaders.push_back(std::make_unique<GLShaderProgram>());
+        if (!m_shaders.back()->init_from_files(name, filenames, defines)) {
+            m_shaders.pop_back();
+            BOOST_LOG_TRIVIAL(warning) << "Optional shader failed to load: " << name;
+        }
     };
 
     assert(m_shaders.empty());
@@ -52,6 +63,7 @@ std::pair<bool, std::string> GLShadersManager::init()
     valid &= append_shader("fxaa", { prefix + "fxaa.vs", prefix + "fxaa.fs" });
     // used to apply screen-space ambient occlusion in post process
     valid &= append_shader("ssao", { prefix + "ssao.vs", prefix + "ssao.fs" });
+    append_optional_shader("toolpath_ssao", { prefix + "toolpath_ssao.vs", prefix + "toolpath_ssao.fs" });
     // used to render 3D scene background
     valid &= append_shader("background", { prefix + "background.vs", prefix + "background.fs" });
 #if SLIC3R_OPENGL_ES

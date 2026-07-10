@@ -5,33 +5,60 @@
 #include "SegmentTemplate.hpp"
 #include "OpenGLUtils.hpp"
 
-#include <cstdint>
-#include <array>
+#include <vector>
 
 namespace libvgcode {
 
-//|     /1-------6\     |
-//|    / |       | \    |
-//|   2--0-------5--7   |
-//|    \ |       | /    |
-//|      3-------4      | 
-static constexpr const std::array<uint8_t, 24> VERTEX_DATA = {
-    0, 1, 2, // front spike
-    0, 2, 3, // front spike
-    0, 3, 4, // right/bottom body 
-    0, 4, 5, // right/bottom body 
-    0, 5, 6, // left/top body 
-    0, 6, 1, // left/top body 
-    5, 4, 7, // back spike
-    5, 7, 6, // back spike
-};
+namespace {
+
+// Unit cube [-0.5, 0.5]^3 as triangle list (36 vertices).
+std::vector<float> build_unit_cube()
+{
+    // 6 faces × 2 tris × 3 verts × 3 floats
+    static const float kCorners[8][3] = {
+        { -0.5f, -0.5f, -0.5f },
+        {  0.5f, -0.5f, -0.5f },
+        {  0.5f,  0.5f, -0.5f },
+        { -0.5f,  0.5f, -0.5f },
+        { -0.5f, -0.5f,  0.5f },
+        {  0.5f, -0.5f,  0.5f },
+        {  0.5f,  0.5f,  0.5f },
+        { -0.5f,  0.5f,  0.5f },
+    };
+    // Winding so outward faces are CCW when viewed from outside.
+    static const int kFaces[6][4] = {
+        { 0, 1, 2, 3 }, // -Z
+        { 4, 7, 6, 5 }, // +Z
+        { 0, 4, 5, 1 }, // -Y
+        { 3, 2, 6, 7 }, // +Y
+        { 0, 3, 7, 4 }, // -X
+        { 1, 5, 6, 2 }, // +X
+    };
+
+    std::vector<float> data;
+    data.reserve(36 * 3);
+    auto push = [&](int idx) {
+        data.push_back(kCorners[idx][0]);
+        data.push_back(kCorners[idx][1]);
+        data.push_back(kCorners[idx][2]);
+    };
+    for (const auto& face : kFaces) {
+        push(face[0]); push(face[1]); push(face[2]);
+        push(face[0]); push(face[2]); push(face[3]);
+    }
+    return data;
+}
+
+} // namespace
 
 void SegmentTemplate::init()
 {
     if (m_vao_id != 0)
         return;
 
-    m_size_in_bytes_gpu += VERTEX_DATA.size() * sizeof(uint8_t);
+    const std::vector<float> vertex_data = build_unit_cube();
+    m_vertex_count = static_cast<int>(vertex_data.size() / 3);
+    m_size_in_bytes_gpu = vertex_data.size() * sizeof(float);
 
     int curr_vertex_array;
     glsafe(glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &curr_vertex_array));
@@ -43,13 +70,9 @@ void SegmentTemplate::init()
 
     glsafe(glGenBuffers(1, &m_vbo_id));
     glsafe(glBindBuffer(GL_ARRAY_BUFFER, m_vbo_id));
-    glsafe(glBufferData(GL_ARRAY_BUFFER, VERTEX_DATA.size() * sizeof(uint8_t), VERTEX_DATA.data(), GL_STATIC_DRAW));
+    glsafe(glBufferData(GL_ARRAY_BUFFER, vertex_data.size() * sizeof(float), vertex_data.data(), GL_STATIC_DRAW));
     glsafe(glEnableVertexAttribArray(0));
-#ifdef ENABLE_OPENGL_ES
-    glsafe(glVertexAttribPointer(0, 1, GL_UNSIGNED_BYTE, GL_FALSE, 0, (const void*)0));
-#else
-    glsafe(glVertexAttribIPointer(0, 1, GL_UNSIGNED_BYTE, 0, (const void*)0));
-#endif // ENABLE_OPENGL_ES
+    glsafe(glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, (const void*)0));
 
     glsafe(glBindBuffer(GL_ARRAY_BUFFER, curr_array_buffer));
     glsafe(glBindVertexArray(curr_vertex_array));
@@ -67,6 +90,7 @@ void SegmentTemplate::shutdown()
     }
 
     m_size_in_bytes_gpu = 0;
+    m_vertex_count = 0;
 }
 
 void SegmentTemplate::render(size_t count)
@@ -78,7 +102,7 @@ void SegmentTemplate::render(size_t count)
     glsafe(glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &curr_vertex_array));
 
     glsafe(glBindVertexArray(m_vao_id));
-    glsafe(glDrawArraysInstanced(GL_TRIANGLES, 0, static_cast<GLsizei>(VERTEX_DATA.size()), static_cast<GLsizei>(count)));
+    glsafe(glDrawArraysInstanced(GL_TRIANGLES, 0, m_vertex_count, static_cast<GLsizei>(count)));
     glsafe(glBindVertexArray(curr_vertex_array));
 }
 

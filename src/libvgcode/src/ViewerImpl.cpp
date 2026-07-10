@@ -16,7 +16,10 @@
 #include <string>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <numeric>
+#include <unordered_set>
 
 namespace libvgcode {
 
@@ -246,6 +249,14 @@ unsigned int init_shader(const std::string& shader_name, const char* vertex_shad
     glcheck();
     glsafe(glAttachShader(shader_id, vs_id));
     glsafe(glAttachShader(shader_id, fs_id));
+    // Segment AABB proxy and option markers both feed attribute 0 as position.
+    if (shader_name == "segments" || shader_name == "options"
+#if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
+        || shader_name == "cog_marker" || shader_name == "tool_marker"
+#endif
+        ) {
+        glsafe(glBindAttribLocation(shader_id, 0, "in_position"));
+    }
     glsafe(glLinkProgram(shader_id));
     res = check_program(shader_id);
     if (!res.empty()) {
@@ -307,7 +318,7 @@ static const std::array<Color, size_t(EGCodeExtrusionRole::COUNT)> DEFAULT_EXTRU
 static const std::array<Color, size_t(EOptionType::COUNT)> DEFAULT_OPTIONS_COLORS{ {
     {  56,  72, 155 }, // Travels
     { 255, 255,   0 }, // Wipes
-    { 205,  34, 214 }, // Retractions
+    { 160,  96,  48 }, // Retractions (turd brown)
     {  73, 173, 207 }, // Unretractions
     { 230, 230, 230 }, // Seams
     { 193, 190,  99 }, // ToolChanges
@@ -762,7 +773,25 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_segments_positions_tex_id          = glGetUniformLocation(m_segments_shader_id, "position_tex");
     m_uni_segments_height_width_angle_tex_id = glGetUniformLocation(m_segments_shader_id, "height_width_angle_tex");
     m_uni_segments_colors_tex_id             = glGetUniformLocation(m_segments_shader_id, "color_tex");
-    m_uni_segments_segment_index_tex_id      = glGetUniformLocation(m_segments_shader_id, "segment_index_tex");
+    m_uni_segments_segment_index_tex_id      = glGetUniformLocation(m_segments_shader_id, "chunk_index_tex");
+    m_uni_segments_cap_radius_scale_id       = glGetUniformLocation(m_segments_shader_id, "u_cap_radius_scale");
+    m_uni_segments_width_scale_id            = glGetUniformLocation(m_segments_shader_id, "u_width_scale");
+    m_uni_segments_height_scale_id           = glGetUniformLocation(m_segments_shader_id, "u_height_scale");
+    m_uni_segments_cross_section_id          = glGetUniformLocation(m_segments_shader_id, "u_cross_section");
+    m_uni_segments_rect_chamfer_id           = glGetUniformLocation(m_segments_shader_id, "u_rect_chamfer");
+    m_uni_segments_ambient_id                = glGetUniformLocation(m_segments_shader_id, "u_ambient");
+    m_uni_segments_diffuse_id                = glGetUniformLocation(m_segments_shader_id, "u_diffuse");
+    m_uni_segments_specular_id               = glGetUniformLocation(m_segments_shader_id, "u_specular");
+    m_uni_segments_shininess_id              = glGetUniformLocation(m_segments_shader_id, "u_shininess");
+    m_uni_segments_backlight_id              = glGetUniformLocation(m_segments_shader_id, "u_backlight");
+    m_uni_segments_rim_id                    = glGetUniformLocation(m_segments_shader_id, "u_rim");
+    m_uni_segments_window_reflection_id      = glGetUniformLocation(m_segments_shader_id, "u_window_reflection");
+    m_uni_segments_lod_min_bead_px_id         = glGetUniformLocation(m_segments_shader_id, "u_lod_min_bead_px");
+    m_uni_segments_px_per_mm_id               = glGetUniformLocation(m_segments_shader_id, "u_px_per_mm");
+    m_uni_segments_fs_camera_position_id     = glGetUniformLocation(m_segments_shader_id, "u_camera_position");
+    m_uni_segments_ray_steps_id              = glGetUniformLocation(m_segments_shader_id, "u_ray_steps");
+    m_uni_segments_fs_view_matrix_id         = glGetUniformLocation(m_segments_shader_id, "view_matrix");
+    m_uni_segments_fs_projection_matrix_id   = glGetUniformLocation(m_segments_shader_id, "projection_matrix");
     glcheck();
     assert(m_uni_segments_view_matrix_id != -1 &&
            m_uni_segments_projection_matrix_id != -1 &&
@@ -772,6 +801,7 @@ void ViewerImpl::init(const std::string& opengl_context_version)
            m_uni_segments_colors_tex_id != -1 &&
            m_uni_segments_segment_index_tex_id != -1);
 
+    // Unit-cube AABB proxy for SDF capsule raymarching.
     m_segment_template.init();
 
     // options shader
@@ -787,15 +817,19 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_options_height_width_angle_tex_id = glGetUniformLocation(m_options_shader_id, "height_width_angle_tex");
     m_uni_options_colors_tex_id             = glGetUniformLocation(m_options_shader_id, "color_tex");
     m_uni_options_segment_index_tex_id      = glGetUniformLocation(m_options_shader_id, "segment_index_tex");
+    m_uni_options_marker_absolute_mm_id     = glGetUniformLocation(m_options_shader_id, "marker_absolute_mm");
+    m_uni_options_marker_size_factor_id      = glGetUniformLocation(m_options_shader_id, "marker_size_factor");
     glcheck();
     assert(m_uni_options_view_matrix_id != -1 &&
            m_uni_options_projection_matrix_id != -1 &&
            m_uni_options_positions_tex_id != -1 &&
            m_uni_options_height_width_angle_tex_id != -1 &&
            m_uni_options_colors_tex_id != -1 &&
-           m_uni_options_segment_index_tex_id != -1);
+           m_uni_options_segment_index_tex_id != -1 &&
+           m_uni_options_marker_absolute_mm_id != -1 &&
+           m_uni_options_marker_size_factor_id != -1);
 
-    m_option_template.init(16);
+    m_retract_option_template.init();
 
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     // cog marker shader
@@ -850,7 +884,7 @@ void ViewerImpl::shutdown()
     m_tool_marker.shutdown();
     m_cog_marker.shutdown();
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
-    m_option_template.shutdown();
+    m_retract_option_template.shutdown();
     m_segment_template.shutdown();
     if (m_options_shader_id != 0) {
         glsafe(glDeleteProgram(m_options_shader_id));
@@ -898,6 +932,8 @@ void ViewerImpl::reset()
     delete_buffers(m_heights_widths_angles_buf_id);
     delete_textures(m_positions_tex_id);
     delete_buffers(m_positions_buf_id);
+    m_positions_cpu.clear();
+    m_hwa_cpu.clear();
 #endif // ENABLE_OPENGL_ES
 }
 
@@ -908,9 +944,122 @@ void ViewerImpl::reset()
 // to position and heights_widths_angles vectors
 using Vec4 = std::array<float, 4>;
 
+static float position_distance_mm(const PathVertex& a, const PathVertex& b)
+{
+    const Vec3 delta = { b.position[0] - a.position[0], b.position[1] - a.position[1], b.position[2] - a.position[2] };
+    return length(delta);
+}
+
+static constexpr float EXTRUSION_JUNCTION_EPSILON_MM = 0.1f;
+
+// Last extrusion vertex before index i, skipping noop padding vertices.
+static size_t find_prev_extrusion_vertex(size_t i, const std::vector<PathVertex>& vertices)
+{
+    if (i == 0)
+        return static_cast<size_t>(-1);
+
+    ptrdiff_t j = static_cast<ptrdiff_t>(i) - 1;
+    while (j >= 0 && vertices[static_cast<size_t>(j)].type == EMoveType::Noop)
+        --j;
+
+    return (j >= 0 && vertices[static_cast<size_t>(j)].type == EMoveType::Extrude)
+        ? static_cast<size_t>(j) : static_cast<size_t>(-1);
+}
+
+// Whether vertex i belongs to the same extrusion polyline as its predecessor (corners, noop bridges, duplicate points).
+static bool extrusion_polyline_continues(size_t i, const std::vector<PathVertex>& vertices, const BitSet<>& valid_lines_bitset)
+{
+    if (i == 0 || vertices[i].type != EMoveType::Extrude)
+        return false;
+
+    const PathVertex& curr = vertices[i];
+
+    if (vertices[i - 1].type == EMoveType::Extrude) {
+        if (valid_lines_bitset[i - 1])
+            return true;
+        return position_distance_mm(vertices[i - 1], curr) < EXTRUSION_JUNCTION_EPSILON_MM;
+    }
+
+    if (vertices[i - 1].type == EMoveType::Noop) {
+        const size_t prev_extr = find_prev_extrusion_vertex(i, vertices);
+        if (prev_extr == static_cast<size_t>(-1))
+            return false;
+        const PathVertex& prev = vertices[prev_extr];
+        const float dist_to_curr = position_distance_mm(prev, curr);
+        const float dist_to_noop = position_distance_mm(prev, vertices[i - 1]);
+        return dist_to_curr < EXTRUSION_JUNCTION_EPSILON_MM || dist_to_noop < EXTRUSION_JUNCTION_EPSILON_MM;
+    }
+
+    return false;
+}
+
+// Arc-length step from the previous connected extrusion vertex to i.
+static float extrusion_polyline_step_mm(size_t i, const std::vector<PathVertex>& vertices, const BitSet<>& valid_lines_bitset)
+{
+    if (!extrusion_polyline_continues(i, vertices, valid_lines_bitset))
+        return 0.0f;
+
+    if (vertices[i - 1].type == EMoveType::Extrude && valid_lines_bitset[i - 1])
+        return position_distance_mm(vertices[i - 1], vertices[i]);
+
+    const size_t prev_extr = find_prev_extrusion_vertex(i, vertices);
+    if (prev_extr != static_cast<size_t>(-1))
+        return position_distance_mm(vertices[prev_extr], vertices[i]);
+
+    return 0.0f;
+}
+
+static float vertex_joint_angle_rad(size_t j, const std::vector<PathVertex>& vertices, const BitSet<>& valid_lines_bitset)
+{
+    if (j == 0 || j + 1 >= vertices.size())
+        return 0.0f;
+    if (!valid_lines_bitset[j - 1] || !valid_lines_bitset[j])
+        return 0.0f;
+    if (vertices[j - 1].type != EMoveType::Extrude || vertices[j].type != EMoveType::Extrude ||
+        vertices[j + 1].type != EMoveType::Extrude)
+        return 0.0f;
+
+    const Vec3 prev_line = vertices[j].position - vertices[j - 1].position;
+    const Vec3 this_line = vertices[j + 1].position - vertices[j].position;
+    const float cross_xy = prev_line[0] * this_line[1] - prev_line[1] * this_line[0];
+    const float dotp_xy  = prev_line[0] * this_line[0] + prev_line[1] * this_line[1];
+    return std::atan2(cross_xy, dotp_xy);
+}
+
+// Shader hard cap (Shaders.hpp MAX_POLYLINE_VERTS). UI/settings clamp to this.
+static constexpr uint32_t MAX_CHUNK_VERTICES_HARD = 24;
+static constexpr float    CHUNK_HW_EPS            = 0.02f;
+// Split polyline chunks at bends sharper than this (keeps SDF unions cheap).
+// Was 5° — too aggressive, so Max chunk vertices rarely mattered. 20° still
+// splits corners while letting straights / gentle arcs merge.
+static constexpr float    CHUNK_SPLIT_ANGLE_RAD = 20.0f * (PI / 180.0f);
+
+using UVec4 = std::array<uint32_t, 4>;
+
+static bool chunk_hw_changed(const Vec4& a, const Vec4& b)
+{
+    return std::abs(a[0] - b[0]) > CHUNK_HW_EPS || std::abs(a[1] - b[1]) > CHUNK_HW_EPS;
+}
+
+// Overhangs / bridges: round bead that hangs below the layer while keeping the same top as Squeeze.
+static bool is_hanging_circle_role(EGCodeExtrusionRole role)
+{
+    return role == EGCodeExtrusionRole::OverhangPerimeter
+        || role == EGCodeExtrusionRole::BridgeInfill
+        || role == EGCodeExtrusionRole::InternalBridgeInfill;
+}
+
+static bool hwa_hanging_circle(const Vec4& hwa)
+{
+    return (static_cast<int>(std::floor(hwa[3] + 0.001f)) & 4) != 0;
+}
+
 static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, float travels_radius, float wipes_radius, BitSet<>& valid_lines_bitset,
     std::vector<Vec4>* positions = nullptr, std::vector<Vec4>* heights_widths_angles = nullptr, bool update_bitset = false) {
   static constexpr const Vec3 ZERO = { 0.0f, 0.0f, 0.0f };
+    // Tiny within-layer world-Z lift so coplanar overlaps resolve to later print order.
+    // Linear in print index across the layer; keep small (~0.01 mm max on a 0.2 mm bead).
+    static constexpr float LAYER_ORDER_Z_FRAC = 0.05f;
     if (positions == nullptr && heights_widths_angles == nullptr)
         return;
     if (vertices.empty())
@@ -922,6 +1071,22 @@ static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, floa
         positions->reserve(vertices.size());
     if (heights_widths_angles != nullptr)
         heights_widths_angles->reserve(vertices.size());
+
+    // Layer id is sequential and vertices arrive layer-by-layer; cache first index
+    // so we can ramp the epsilon by print order within each layer.
+    uint32_t max_layer_id = 0;
+    for (const PathVertex& v : vertices)
+        max_layer_id = std::max(max_layer_id, v.layer_id);
+    std::vector<uint32_t> layer_first(max_layer_id + 1, std::numeric_limits<uint32_t>::max());
+    std::vector<uint32_t> layer_last(max_layer_id + 1, 0);
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        const uint32_t lid = vertices[i].layer_id;
+        if (layer_first[lid] == std::numeric_limits<uint32_t>::max())
+            layer_first[lid] = static_cast<uint32_t>(i);
+        layer_last[lid] = static_cast<uint32_t>(i);
+    }
+
+    float cumulative_path_mm = 0.0f;
     for (size_t i = 0; i < vertices.size(); ++i) {
         const PathVertex& v = vertices[i];
         const EMoveType move_type = v.type;
@@ -941,13 +1106,36 @@ static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, floa
             if (update_bitset)
                 valid_lines_bitset.reset(i);
         }
+
+        float layer_order_z = 0.0f;
+        if (move_type == EMoveType::Extrude && v.height > 0.0f) {
+            const uint32_t lid = v.layer_id;
+            const uint32_t first = layer_first[lid];
+            const uint32_t last = layer_last[lid];
+            const float span = float(last - first);
+            const float t = (span > 0.0f) ? float(i - first) / span : 0.0f;
+            layer_order_z = t * LAYER_ORDER_Z_FRAC * v.height;
+        }
         
         if (positions != nullptr) {
-            // the last component is a dummy float to comply with GL_RGBA32F format
-            Vec4 position = { v.position[0], v.position[1], v.position[2], 0.0f };
-            if (move_type == EMoveType::Extrude)
+            float path_mm = 0.0f;
+            if (move_type == EMoveType::Extrude) {
+                if (extrusion_polyline_continues(i, vertices, valid_lines_bitset))
+                    cumulative_path_mm += extrusion_polyline_step_mm(i, vertices, valid_lines_bitset);
+                else
+                    cumulative_path_mm = 0.0f;
+                path_mm = cumulative_path_mm;
+            } else {
+                cumulative_path_mm = 0.0f;
+            }
+
+            Vec4 position = { v.position[0], v.position[1], v.position[2], path_mm };
+            if (move_type == EMoveType::Extrude) {
                 // push down extrusion vertices by half height to render them at the right z
                 position[2] -= 0.5f * v.height;
+                // epsilon lift for later same-layer segments (coplanar top tie-break)
+                position[2] += layer_order_z;
+            }
             positions->emplace_back(position);
         }
 
@@ -974,10 +1162,29 @@ static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, floa
             else if (v.is_option())
                 bias = 0.1f;
 
-            // the last component is a dummy float to comply with GL_RGBA32F format
-            // ORCA: Pass bias to shader
-            heights_widths_angles->push_back({ height, width,
-                std::atan2(prev_line[0] * this_line[1] - prev_line[1] * this_line[0], dot(prev_line, this_line)), bias });
+            float joint_angle = 0.0f;
+            if (prev_line_valid && this_line_valid) {
+                const float cross = prev_line[0] * this_line[1] - prev_line[1] * this_line[0];
+                const float dotp  = dot(prev_line, this_line);
+                joint_angle = std::atan2(cross, dotp);
+            }
+
+            // Cap bits in w channel: integer part = flags, fractional part = z bias.
+            // bit 0 -> free start, bit 1 -> free end, bit 2 -> hanging circle.
+            int cap_bits = 0;
+            if (move_type == EMoveType::Extrude) {
+                const bool prev_extrusion = extrusion_polyline_continues(i, vertices, valid_lines_bitset);
+                const bool next_extrusion = (i + 1 < vertices.size() && vertices[i + 1].type == EMoveType::Extrude) &&
+                                            extrusion_polyline_continues(i + 1, vertices, valid_lines_bitset);
+                if (!prev_extrusion)
+                    cap_bits |= 1;
+                if (!next_extrusion)
+                    cap_bits |= 2;
+                if (is_hanging_circle_role(v.role))
+                    cap_bits |= 4;
+            }
+
+            heights_widths_angles->push_back({ height, width, joint_angle, float(cap_bits) + bias });
         }
     }
 }
@@ -1069,6 +1276,8 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
     positions.reserve(m_vertices.size());
     heights_widths_angles.reserve(m_vertices.size());
     extract_pos_and_or_hwa(m_vertices, m_travels_radius, m_wipes_radius, m_valid_lines_bitset, &positions, &heights_widths_angles, true);
+    m_positions_cpu = positions;
+    m_hwa_cpu       = heights_widths_angles;
 
     if (!positions.empty()) {
 #ifdef ENABLE_OPENGL_ES
@@ -1132,7 +1341,7 @@ void ViewerImpl::update_enabled_entities()
     if (m_vertices.empty())
         return;
 
-    std::vector<uint32_t> enabled_segments;
+    std::vector<UVec4>  enabled_chunks;
     std::vector<uint32_t> enabled_options;
     Interval range = m_view_range.get_visible();
 
@@ -1152,6 +1361,18 @@ void ViewerImpl::update_enabled_entities()
         if (layers_range[0] > 0 && layers_range[0] == layers_range[1])
             --range[0];
     }
+
+    auto emit_chunk = [&](uint32_t start, uint32_t count, uint32_t chunk_id, uint32_t color_vertex) {
+        if (count < 2 || start + count > m_positions_cpu.size())
+            return;
+        const uint32_t flags = color_vertex << 1u;
+        enabled_chunks.push_back({ start, count, chunk_id, flags });
+    };
+
+    // Collect drawable edge starts using the same rules as the legacy per-segment path.
+    struct EdgeStart { uint32_t idx; };
+    std::vector<EdgeStart> edge_starts;
+    edge_starts.reserve(range[1] - range[0]);
 
     for (size_t i = range[0]; i < range[1]; ++i) {
         const PathVertex& v = m_vertices[i];
@@ -1177,31 +1398,89 @@ void ViewerImpl::update_enabled_entities()
         else
             continue;
 
-        if (v.is_option())
+        if (v.is_option()) {
             enabled_options.push_back(static_cast<uint32_t>(i));
-        else
-            enabled_segments.push_back(static_cast<uint32_t>(i));
+            continue;
+        }
+
+        if (i + 1 >= m_vertices.size())
+            continue;
+
+        edge_starts.push_back({ static_cast<uint32_t>(i) });
+    }
+
+    const uint32_t max_chunk_vertices = static_cast<uint32_t>(std::clamp(
+        m_settings.extrusion_render.max_chunk_vertices, 2, static_cast<int>(MAX_CHUNK_VERTICES_HARD)));
+
+    // Merge consecutive edges into polyline chunks.
+    auto can_extend_chunk = [&](uint32_t chunk_start, uint32_t chunk_count, uint32_t next_edge) -> bool {
+        if (chunk_count >= max_chunk_vertices)
+            return false;
+        const uint32_t last_v = chunk_start + chunk_count - 1;
+        if (next_edge != last_v)
+            return false;
+        const uint32_t next_v = next_edge + 1;
+        if (next_v >= m_positions_cpu.size())
+            return false;
+        if (!m_valid_lines_bitset[next_edge])
+            return false;
+
+        const PathVertex& v_last = m_vertices[last_v];
+        const PathVertex& v_next = m_vertices[next_v];
+        if (v_last.type != v_next.type)
+            return false;
+        if (v_last.is_extrusion()) {
+            if (!extrusion_polyline_continues(next_v, m_vertices, m_valid_lines_bitset))
+                return false;
+            // Don't merge hanging-circle beads with normal cross-sections.
+            if (hwa_hanging_circle(m_hwa_cpu[last_v]) != hwa_hanging_circle(m_hwa_cpu[next_v]))
+                return false;
+            const float joint = vertex_joint_angle_rad(next_v - 1, m_vertices, m_valid_lines_bitset);
+            if (std::abs(joint) >= CHUNK_SPLIT_ANGLE_RAD)
+                return false;
+            if (chunk_hw_changed(m_hwa_cpu[last_v], m_hwa_cpu[next_v]))
+                return false;
+        }
+        return true;
+    };
+
+    uint32_t chunk_id = 0;
+    for (size_t e = 0; e < edge_starts.size(); ++e) {
+        const uint32_t start = edge_starts[e].idx;
+        uint32_t count = 2;
+
+        while (e + 1 < edge_starts.size()) {
+            const uint32_t next_edge = edge_starts[e + 1].idx;
+            if (!can_extend_chunk(start, count, next_edge))
+                break;
+            ++count;
+            ++e;
+        }
+
+        emit_chunk(start, count, chunk_id++, start);
     }
 
 #ifdef ENABLE_OPENGL_ES
-    m_texture_data.set_enabled_segments(enabled_segments);
+    std::vector<uint32_t> enabled_segments_legacy;
+    enabled_segments_legacy.reserve(enabled_chunks.size());
+    for (const UVec4& c : enabled_chunks)
+        enabled_segments_legacy.push_back(c[0]);
+    m_texture_data.set_enabled_segments(enabled_segments_legacy);
     m_texture_data.set_enabled_options(enabled_options);
 #else
-    m_enabled_segments_count = enabled_segments.size();
-    m_enabled_options_count = enabled_options.size();
+    m_enabled_segments_count = enabled_chunks.size();
+    m_enabled_options_count  = enabled_options.size();
 
-    m_enabled_segments_tex_size = enabled_segments.size() * sizeof(uint32_t);
-    m_enabled_options_tex_size = enabled_options.size() * sizeof(uint32_t);
+    m_enabled_segments_tex_size = enabled_chunks.size() * sizeof(UVec4);
+    m_enabled_options_tex_size  = enabled_options.size() * sizeof(uint32_t);
 
-    // update gpu buffer for enabled segments
     assert(m_enabled_segments_buf_id > 0);
     glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_enabled_segments_buf_id));
-    if (!enabled_segments.empty())
-        glsafe(glBufferData(GL_TEXTURE_BUFFER, enabled_segments.size() * sizeof(uint32_t), enabled_segments.data(), GL_STATIC_DRAW));
+    if (!enabled_chunks.empty())
+        glsafe(glBufferData(GL_TEXTURE_BUFFER, enabled_chunks.size() * sizeof(UVec4), enabled_chunks.data(), GL_STATIC_DRAW));
     else
         glsafe(glBufferData(GL_TEXTURE_BUFFER, 0, nullptr, GL_STATIC_DRAW));
 
-    // update gpu buffer for enabled options
     assert(m_enabled_options_buf_id > 0);
     glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_enabled_options_buf_id));
     if (!enabled_options.empty())
@@ -1445,6 +1724,40 @@ void ViewerImpl::toggle_extrusion_role_visibility(EGCodeExtrusionRole role)
     update_view_full_range();
     m_settings.update_enabled_entities = true;
     m_settings.update_colors = true;
+}
+
+void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& settings)
+{
+    const int old_max_chunk = m_settings.extrusion_render.max_chunk_vertices;
+    m_settings.extrusion_render = settings;
+    m_settings.extrusion_render.raymarch_steps = std::clamp(m_settings.extrusion_render.raymarch_steps, 6, 32);
+    m_settings.extrusion_render.max_chunk_vertices = std::clamp(m_settings.extrusion_render.max_chunk_vertices, 2,
+        static_cast<int>(MAX_CHUNK_VERTICES_HARD));
+    m_settings.extrusion_render.cap_radius_scale = std::clamp(m_settings.extrusion_render.cap_radius_scale, 0.25f, 4.0f);
+    m_settings.extrusion_render.width_scale  = 1.0f;
+    m_settings.extrusion_render.height_scale = 1.0f;
+    m_settings.extrusion_render.rect_chamfer = std::clamp(m_settings.extrusion_render.rect_chamfer, 0.0f, 1.0f);
+    m_settings.extrusion_render.ambient   = std::clamp(m_settings.extrusion_render.ambient,   0.0f, 1.0f);
+    m_settings.extrusion_render.diffuse   = std::clamp(m_settings.extrusion_render.diffuse,   0.0f, 2.0f);
+    m_settings.extrusion_render.specular  = std::clamp(m_settings.extrusion_render.specular,  0.0f, 2.0f);
+    m_settings.extrusion_render.shininess = std::clamp(m_settings.extrusion_render.shininess, 1.0f, 256.0f);
+    m_settings.extrusion_render.backlight = std::clamp(m_settings.extrusion_render.backlight, 0.0f, 1.0f);
+    m_settings.extrusion_render.rim       = std::clamp(m_settings.extrusion_render.rim,       0.0f, 1.0f);
+    m_settings.extrusion_render.lod_min_bead_px = std::clamp(m_settings.extrusion_render.lod_min_bead_px, 0.0f, 300.0f);
+    m_settings.extrusion_render.ssao_intensity = std::clamp(m_settings.extrusion_render.ssao_intensity, 0.0f, 1.0f);
+    // Chunk list is rebuilt from CPU caches; not every frame, only when this changes.
+    if (old_max_chunk != m_settings.extrusion_render.max_chunk_vertices) {
+        m_settings.update_enabled_entities = true;
+        // Apply immediately so the slider is noticeable without waiting for the next render flag flush.
+        update_enabled_entities();
+    }
+}
+
+void ViewerImpl::set_retract_marker_settings(const RetractMarkerSettings& settings)
+{
+    m_settings.retract_marker = settings;
+    m_settings.retract_marker.size_factor = std::clamp(m_settings.retract_marker.size_factor, 0.25f, 8.0f);
+    m_settings.retract_marker.style = ERetractMarkerStyle::RadishDrop;
 }
 
 void ViewerImpl::set_view_visible_range(Interval::value_type min, Interval::value_type max)
@@ -1693,7 +2006,7 @@ size_t ViewerImpl::get_used_gpu_memory() const
 {
     size_t ret = 0;
     ret += m_segment_template.size_in_bytes_gpu();
-    ret += m_option_template.size_in_bytes_gpu();
+    ret += m_retract_option_template.size_in_bytes_gpu();
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     ret += m_tool_marker.size_in_bytes_gpu();
     ret += m_cog_marker.size_in_bytes_gpu();
@@ -1931,6 +2244,8 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
 
     glsafe(glUseProgram(m_segments_shader_id));
 
+    const auto& er = m_settings.extrusion_render;
+
     glsafe(glUniform1i(m_uni_segments_positions_tex_id, 0));
     glsafe(glUniform1i(m_uni_segments_height_width_angle_tex_id, 1));
     glsafe(glUniform1i(m_uni_segments_colors_tex_id, 2));
@@ -1939,7 +2254,39 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glUniformMatrix4fv(m_uni_segments_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
     glsafe(glUniform3fv(m_uni_segments_camera_position_id, 1, camera_position.data()));
 
-    glsafe(glDisable(GL_CULL_FACE));
+    // Map UI quality slider (6..32) onto coarse raymarch steps; fragment shader
+    // binary-searches the hit (5 iters) so mid slider values stay clean at grazing angles.
+    const int ray_steps = std::clamp(er.raymarch_steps, 8, 40);
+    glsafe(glUniform1f(m_uni_segments_cap_radius_scale_id, er.cap_radius_scale));
+    glsafe(glUniform1f(m_uni_segments_width_scale_id, er.width_scale));
+    glsafe(glUniform1f(m_uni_segments_height_scale_id, er.height_scale));
+    glsafe(glUniform1i(m_uni_segments_cross_section_id, static_cast<int>(er.cross_section)));
+    if (m_uni_segments_rect_chamfer_id != -1)
+        glsafe(glUniform1f(m_uni_segments_rect_chamfer_id, er.rect_chamfer));
+    glsafe(glUniform1f(m_uni_segments_ambient_id, er.ambient));
+    glsafe(glUniform1f(m_uni_segments_diffuse_id, er.diffuse));
+    glsafe(glUniform1f(m_uni_segments_specular_id, er.specular));
+    glsafe(glUniform1f(m_uni_segments_shininess_id, er.shininess));
+    if (m_uni_segments_backlight_id != -1)
+        glsafe(glUniform1f(m_uni_segments_backlight_id, er.backlight));
+    if (m_uni_segments_rim_id != -1)
+        glsafe(glUniform1f(m_uni_segments_rim_id, er.rim));
+    if (m_uni_segments_window_reflection_id != -1)
+        glsafe(glUniform1f(m_uni_segments_window_reflection_id, er.window_reflection ? 1.0f : 0.0f));
+    if (m_uni_segments_lod_min_bead_px_id != -1)
+        glsafe(glUniform1f(m_uni_segments_lod_min_bead_px_id, er.lod_min_bead_px));
+    if (m_uni_segments_px_per_mm_id != -1)
+        glsafe(glUniform1f(m_uni_segments_px_per_mm_id, m_screen_px_per_mm));
+    glsafe(glUniform3fv(m_uni_segments_fs_camera_position_id, 1, camera_position.data()));
+    if (m_uni_segments_ray_steps_id != -1)
+        glsafe(glUniform1i(m_uni_segments_ray_steps_id, ray_steps));
+
+    // Raymarch AABBs: draw back faces only → ~1 fragment/pixel and works when
+    // the camera is inside a proxy box (front-face-only would go blank).
+    GLint curr_cull_face_mode = GL_BACK;
+    glsafe(glGetIntegerv(GL_CULL_FACE_MODE, &curr_cull_face_mode));
+    glsafe(glEnable(GL_CULL_FACE));
+    glsafe(glCullFace(GL_FRONT));
 
 #ifdef ENABLE_OPENGL_ES
     int curr_bound_texture = 0;
@@ -1961,10 +2308,9 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     }
 #else
     std::array<int, 4> curr_bound_texture = { 0, 0, 0, 0 };
-    for (int i = 0; i < curr_bound_texture.size(); ++i) {
+    for (int i = 0; i < static_cast<int>(curr_bound_texture.size()); ++i) {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glGetIntegerv(GL_TEXTURE_BINDING_BUFFER, &curr_bound_texture[i]));
-        //assert(curr_bound_texture[i] == 0);
     }
 
     glsafe(glActiveTexture(GL_TEXTURE0));
@@ -1978,22 +2324,23 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32F, m_colors_buf_id));
     glsafe(glActiveTexture(GL_TEXTURE3));
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_enabled_segments_tex_id));
-    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, m_enabled_segments_buf_id));
+    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, m_enabled_segments_buf_id));
 
     m_segment_template.render(m_enabled_segments_count);
 #endif // ENABLE_OPENGL_ES
 
-    if (curr_cull_face)
-        glsafe(glEnable(GL_CULL_FACE));
+    glsafe(glCullFace(curr_cull_face_mode));
+    if (!curr_cull_face)
+        glsafe(glDisable(GL_CULL_FACE));
 
     glsafe(glUseProgram(curr_shader));
-#ifdef ENABLE_OPENGL_ES
-    glsafe(glBindTexture(GL_TEXTURE_2D, curr_bound_texture));
-#else
-    for (int i = 0; i < curr_bound_texture.size(); ++i) {
+#ifndef ENABLE_OPENGL_ES
+    for (int i = 0; i < static_cast<int>(curr_bound_texture.size()); ++i) {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, curr_bound_texture[i]));
     }
+#else
+    glsafe(glBindTexture(GL_TEXTURE_2D, curr_bound_texture));
 #endif // ENABLE_OPENGL_ES
     glsafe(glActiveTexture(curr_active_texture));
 }
@@ -2004,10 +2351,11 @@ void ViewerImpl::render_options(const Mat4x4& view_matrix, const Mat4x4& project
         return;
 
 #ifdef ENABLE_OPENGL_ES
-    if (m_texture_data.get_enabled_options_count() == 0)
+    const size_t options_count = m_texture_data.get_enabled_options_count();
 #else
-    if (m_enabled_options_count == 0)
+    const size_t options_count = m_enabled_options_count;
 #endif // ENABLE_OPENGL_ES
+    if (options_count == 0)
         return;
 
     int curr_active_texture = 0;
@@ -2023,6 +2371,8 @@ void ViewerImpl::render_options(const Mat4x4& view_matrix, const Mat4x4& project
     glsafe(glUniform1i(m_uni_options_height_width_angle_tex_id, 1));
     glsafe(glUniform1i(m_uni_options_colors_tex_id, 2));
     glsafe(glUniform1i(m_uni_options_segment_index_tex_id, 3));
+    glsafe(glUniform1i(m_uni_options_marker_absolute_mm_id, 1));
+    glsafe(glUniform1f(m_uni_options_marker_size_factor_id, m_settings.retract_marker.size_factor));
     glsafe(glUniformMatrix4fv(m_uni_options_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
     glsafe(glUniformMatrix4fv(m_uni_options_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
 
@@ -2044,14 +2394,13 @@ void ViewerImpl::render_options(const Mat4x4& view_matrix, const Mat4x4& project
         glsafe(glBindTexture(GL_TEXTURE_2D, m_texture_data.get_colors_tex_id(i).first));
         glsafe(glActiveTexture(GL_TEXTURE3));
         glsafe(glBindTexture(GL_TEXTURE_2D, id));
-        m_option_template.render(count);
+        m_retract_option_template.render(m_settings.retract_marker.style, count);
     }
 #else
     std::array<int, 4> curr_bound_texture = { 0, 0, 0, 0 };
     for (int i = 0; i < curr_bound_texture.size(); ++i) {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glGetIntegerv(GL_TEXTURE_BINDING_BUFFER, &curr_bound_texture[i]));
-        //assert(curr_bound_texture[i] == 0);
     }
 
     glsafe(glActiveTexture(GL_TEXTURE0));
@@ -2067,7 +2416,7 @@ void ViewerImpl::render_options(const Mat4x4& view_matrix, const Mat4x4& project
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_enabled_options_tex_id));
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, m_enabled_options_buf_id));
 
-    m_option_template.render(m_enabled_options_count);
+    m_retract_option_template.render(m_settings.retract_marker.style, m_enabled_options_count);
 #endif // ENABLE_OPENGL_ES
 
     if (!curr_cull_face)

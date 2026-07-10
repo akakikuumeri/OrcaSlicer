@@ -20,6 +20,8 @@ struct Settings
 		ETimeMode time_mode{ ETimeMode::Normal };
 		bool top_layer_only_view_range{ false };
 		bool spiral_vase_mode{ false };
+        ExtrusionRenderSettings extrusion_render;
+        RetractMarkerSettings retract_marker;
 		//
 		// Required update flags
 		//

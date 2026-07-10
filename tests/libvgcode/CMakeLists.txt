@@ -1,0 +1,22 @@
+get_filename_component(_TEST_NAME ${CMAKE_CURRENT_LIST_DIR} NAME)
+
+add_executable(extrusion_preview_render
+    extrusion_preview_render.cpp
+)
+target_link_libraries(extrusion_preview_render PRIVATE libvgcode glad glfw OpenGL::GL PNG::PNG)
+target_include_directories(extrusion_preview_render PRIVATE ${CMAKE_SOURCE_DIR}/src)
+set_property(TARGET extrusion_preview_render PROPERTY FOLDER "tests")
+
+add_executable(${_TEST_NAME}_tests
+    ${_TEST_NAME}_tests.cpp
+)
+target_link_libraries(${_TEST_NAME}_tests PRIVATE libvgcode glad glfw OpenGL::GL PNG::PNG Catch2::Catch2WithMain test_common)
+target_include_directories(${_TEST_NAME}_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+set_property(TARGET ${_TEST_NAME}_tests PROPERTY FOLDER "tests")
+
+if (MSVC)
+    target_compile_definitions(${_TEST_NAME}_tests PRIVATE DO_NOT_USE_WMAIN)
+endif()
+
+orcaslicer_copy_test_dlls()
+orcaslicer_discover_tests(${_TEST_NAME}_tests)

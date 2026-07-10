@@ -92,6 +92,31 @@ void Viewer::toggle_extrusion_role_visibility(EGCodeExtrusionRole role)
     m_impl->toggle_extrusion_role_visibility(role);
 }
 
+const ExtrusionRenderSettings& Viewer::get_extrusion_render_settings() const
+{
+    return m_impl->get_extrusion_render_settings();
+}
+
+void Viewer::set_extrusion_render_settings(const ExtrusionRenderSettings& settings)
+{
+    m_impl->set_extrusion_render_settings(settings);
+}
+
+void Viewer::set_screen_px_per_mm(float px_per_mm)
+{
+    m_impl->set_screen_px_per_mm(px_per_mm);
+}
+
+const RetractMarkerSettings& Viewer::get_retract_marker_settings() const
+{
+    return m_impl->get_retract_marker_settings();
+}
+
+void Viewer::set_retract_marker_settings(const RetractMarkerSettings& settings)
+{
+    m_impl->set_retract_marker_settings(settings);
+}
+
 const Color& Viewer::get_extrusion_role_color(EGCodeExtrusionRole role) const
 {
     return m_impl->get_extrusion_role_color(role);

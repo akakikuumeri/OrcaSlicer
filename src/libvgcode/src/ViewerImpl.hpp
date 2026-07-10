@@ -7,7 +7,7 @@
 
 #include "Settings.hpp"
 #include "SegmentTemplate.hpp"
-#include "OptionTemplate.hpp"
+#include "RetractOptionTemplate.hpp"
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
 #include "CogMarker.hpp"
 #include "ToolMarker.hpp"
@@ -121,6 +121,13 @@ public:
 
     bool is_extrusion_role_visible(EGCodeExtrusionRole role) const;
     void toggle_extrusion_role_visibility(EGCodeExtrusionRole role);
+
+    const ExtrusionRenderSettings& get_extrusion_render_settings() const { return m_settings.extrusion_render; }
+    void set_extrusion_render_settings(const ExtrusionRenderSettings& settings);
+    void set_screen_px_per_mm(float px_per_mm) { m_screen_px_per_mm = px_per_mm > 0.0f ? px_per_mm : 0.0f; }
+
+    const RetractMarkerSettings& get_retract_marker_settings() const { return m_settings.retract_marker; }
+    void set_retract_marker_settings(const RetractMarkerSettings& settings);
 
     const Interval& get_view_full_range() const { return m_view_range.get_full(); }
     const Interval& get_view_enabled_range() const { return m_view_range.get_enabled(); }
@@ -237,6 +244,10 @@ private:
     //
     float m_wipes_radius{ DEFAULT_WIPES_RADIUS_MM };
     //
+    // Pixels per world millimetre (from camera); drives screen-size LOD.
+    //
+    float m_screen_px_per_mm{ 0.0f };
+    //
     // Palette used to render extrusion roles
     //
     std::array<Color, size_t(EGCodeExtrusionRole::COUNT)> m_extrusion_roles_colors;
@@ -252,9 +263,9 @@ private:
     //
     SegmentTemplate m_segment_template;
     //
-    // The OpenGL element used to represent all option markers
+    // The OpenGL element used to represent all option markers (radish drop)
     //
-    OptionTemplate m_option_template;
+    RetractOptionTemplate m_retract_option_template;
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     //
     // The OpenGL element used to represent the center of gravity
@@ -271,6 +282,10 @@ private:
     // cpu buffer to store vertices
     //
     std::vector<PathVertex> m_vertices;
+
+    // cpu cache of path geometry (for polyline chunk building)
+    std::vector<std::array<float, 4>> m_positions_cpu;
+    std::vector<std::array<float, 4>> m_hwa_cpu;
 
     // Cache for the colors to reduce the need to recalculate colors of all the vertices.
     std::vector<float> m_vertices_colors;
@@ -321,6 +336,24 @@ private:
     int m_uni_segments_height_width_angle_tex_id{ -1 };
     int m_uni_segments_colors_tex_id{ -1 };
     int m_uni_segments_segment_index_tex_id{ -1 };
+    int m_uni_segments_cap_radius_scale_id{ -1 };
+    int m_uni_segments_width_scale_id{ -1 };
+    int m_uni_segments_height_scale_id{ -1 };
+    int m_uni_segments_cross_section_id{ -1 };
+    int m_uni_segments_rect_chamfer_id{ -1 };
+    int m_uni_segments_ambient_id{ -1 };
+    int m_uni_segments_diffuse_id{ -1 };
+    int m_uni_segments_specular_id{ -1 };
+    int m_uni_segments_shininess_id{ -1 };
+    int m_uni_segments_backlight_id{ -1 };
+    int m_uni_segments_rim_id{ -1 };
+    int m_uni_segments_window_reflection_id{ -1 };
+    int m_uni_segments_lod_min_bead_px_id{ -1 };
+    int m_uni_segments_px_per_mm_id{ -1 };
+    int m_uni_segments_fs_camera_position_id{ -1 };
+    int m_uni_segments_ray_steps_id{ -1 };
+    int m_uni_segments_fs_view_matrix_id{ -1 };
+    int m_uni_segments_fs_projection_matrix_id{ -1 };
     //
     // Caches for OpenGL uniforms id for options shader 
     //
@@ -330,6 +363,8 @@ private:
     int m_uni_options_height_width_angle_tex_id{ -1 };
     int m_uni_options_colors_tex_id{ -1 };
     int m_uni_options_segment_index_tex_id{ -1 };
+    int m_uni_options_marker_absolute_mm_id{ -1 };
+    int m_uni_options_marker_size_factor_id{ -1 };
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     //
     // Caches for OpenGL uniforms id for cog marker shader 
