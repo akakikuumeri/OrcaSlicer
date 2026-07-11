@@ -15,9 +15,16 @@ int main(int argc, char* argv[])
         std::filesystem::path out_grazing = "extrusion_preview_grazing.png";
         std::filesystem::path out_lod     = "extrusion_preview_arc_lod.png";
 
+        std::filesystem::path gcode_in;
+        std::filesystem::path gcode_out = "extrusion_preview_gcode.png";
+
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--out-l" && i + 1 < argc)
+            if (arg == "--gcode" && i + 1 < argc)
+                gcode_in = argv[++i];
+            else if (arg == "--gcode-out" && i + 1 < argc)
+                gcode_out = argv[++i];
+            else if (arg == "--out-l" && i + 1 < argc)
                 out_l = argv[++i];
             else if (arg == "--out-arc" && i + 1 < argc)
                 out_arc = argv[++i];
@@ -29,6 +36,13 @@ int main(int argc, char* argv[])
                 std::cout << "Usage: extrusion_preview_render [--out-l path] [--out-arc path] [--out-grazing path] [--out-lod path]\n";
                 return 0;
             }
+        }
+
+        // Real g-code scene: when given, render only it (fast iteration loop).
+        if (!gcode_in.empty()) {
+            extrusion_preview::render_gcode_file_preview(gcode_in, gcode_out);
+            std::cout << "Wrote " << gcode_out << '\n';
+            return 0;
         }
 
         extrusion_preview::render_l_corner_preview(out_l);
@@ -43,11 +57,29 @@ int main(int argc, char* argv[])
         extrusion_preview::render_arc_lod_preview(out_lod);
         std::cout << "Wrote " << out_lod << '\n';
 
+        extrusion_preview::render_arc_tight_chunk_preview("extrusion_preview_arc_tight_chunk.png");
+        std::cout << "Wrote extrusion_preview_arc_tight_chunk.png\n";
+
         extrusion_preview::render_zigzag_preview("extrusion_preview_zigzag.png");
         std::cout << "Wrote extrusion_preview_zigzag.png\n";
 
+        extrusion_preview::render_acute_transition_preview("extrusion_preview_acute_transition.png");
+        std::cout << "Wrote extrusion_preview_acute_transition.png\n";
+
         extrusion_preview::render_zigzag_closeup_preview("extrusion_preview_zigzag_close.png");
         std::cout << "Wrote extrusion_preview_zigzag_close.png\n";
+
+        extrusion_preview::render_chunked_line_preview("extrusion_preview_chunked_line.png");
+        std::cout << "Wrote extrusion_preview_chunked_line.png\n";
+
+        extrusion_preview::render_chunk_row_preview("extrusion_preview_chunk_row.png");
+        std::cout << "Wrote extrusion_preview_chunk_row.png\n";
+
+        extrusion_preview::render_variable_width_preview("extrusion_preview_var_width.png");
+        std::cout << "Wrote extrusion_preview_var_width.png\n";
+
+        extrusion_preview::render_var_width_field_preview("extrusion_preview_var_width_field.png");
+        std::cout << "Wrote extrusion_preview_var_width_field.png\n";
 
         extrusion_preview::render_field_grazing_preview("extrusion_preview_field_grazing.png");
         std::cout << "Wrote extrusion_preview_field_grazing.png\n";

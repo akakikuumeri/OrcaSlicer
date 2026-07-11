@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -188,14 +189,17 @@ inline void frame_xy_corner(const libvgcode::PathVertex& corner_vertex,
 }
 
 // Long straight run: merges into a single polyline chunk with a long AABB —
-// the worst case for grazing-angle raymarch stalls.
+// the worst case for grazing-angle raymarch stalls. Emits g-code style
+// boundary duplicates so chunk splits land on zero-length edges as in the app.
 inline libvgcode::GCodeInputData make_long_straight_path(int segments = 20, float length = 40.f)
 {
     libvgcode::GCodeInputData data;
-    data.vertices.reserve(static_cast<size_t>(segments) + 1);
+    data.vertices.reserve(2 * static_cast<size_t>(segments) + 1);
     for (int i = 0; i <= segments; ++i) {
         const float t = static_cast<float>(i) / static_cast<float>(segments);
         data.vertices.push_back(extrude_vertex({ -0.5f * length + length * t, 0.f, 0.f }));
+        if (i > 0 && i < segments)
+            data.vertices.push_back(extrude_vertex({ -0.5f * length + length * t, 0.f, 0.f }));
     }
     return data;
 }
@@ -319,13 +323,15 @@ inline bool write_png_rgba(const std::filesystem::path& path, int width, int hei
 
 struct RenderOptions
 {
-    int   width           = 1280;
-    int   height          = 960;
-    int   raymarch_steps  = 32;   // app default is 16
-    float lod_min_bead_px = 0.f;  // 0 = LOD off
-    float px_per_mm       = 0.f;  // 0 = unset (ortho derives it automatically)
-    bool  ortho           = false;
-    float ortho_half_h    = 10.f; // world mm of half the viewport height (ortho only)
+    int   width              = 1280;
+    int   height             = 960;
+    int   raymarch_steps     = 32;   // app default is 16
+    int   max_chunk_vertices = 24;
+    float lod_min_bead_px    = 0.f;  // 0 = LOD off
+    float px_per_mm          = 0.f;  // 0 = unset (ortho derives it automatically)
+    bool  ortho              = false;
+    float ortho_half_h       = 10.f; // world mm of half the viewport height (ortho only)
+    libvgcode::EExtrusionCrossSection cross_section = libvgcode::EExtrusionCrossSection::Oval;
 };
 
 inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData& path_data,
@@ -344,10 +350,11 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     viewer.init(version ? version : "3.2");
 
     libvgcode::ExtrusionRenderSettings er;
-    er.raymarch_steps  = opts.raymarch_steps;
+    er.raymarch_steps     = opts.raymarch_steps;
+    er.max_chunk_vertices = opts.max_chunk_vertices;
     er.height_scale    = 1.f;
     er.width_scale     = 1.f;
-    er.cross_section   = libvgcode::EExtrusionCrossSection::Oval;
+    er.cross_section   = opts.cross_section;
     er.shininess       = 48.f;
     er.ambient         = 0.22f;
     er.diffuse         = 0.72f;
@@ -490,6 +497,42 @@ inline void render_arc_preview(const std::filesystem::path& output_path,
     render_preview_png(output_path, path, eye, center, opts);
 }
 
+// Same gentle arc, but matching the app bug report's exact settings: Squeeze,
+// max_chunk_vertices=2 (every vertex is a chunk boundary — single-edge
+// chunks, the tightest possible), raymarch_steps=16. Closer camera than
+// render_arc_preview to inspect the silhouette/edge detail.
+inline void render_arc_tight_chunk_preview(const std::filesystem::path& output_path,
+                                           int width = 1280,
+                                           int height = 960)
+{
+    const libvgcode::GCodeInputData path = make_gentle_arc_path();
+    const size_t mid = path.vertices.size() / 2;
+    const libvgcode::PathVertex& mid_v = path.vertices[mid];
+
+    const float bead = std::max(0.5f * mid_v.width, 0.5f * mid_v.height);
+    const float dist = bead * 4.f;
+
+    const libvgcode::Vec3 center = {
+        mid_v.position[0],
+        mid_v.position[1],
+        extrusion_render_z(mid_v),
+    };
+    const libvgcode::Vec3 radial = normalize({ mid_v.position[0], mid_v.position[1], 0.f });
+    const libvgcode::Vec3 eye = {
+        center[0] + radial[0] * dist,
+        center[1] + radial[1] * dist,
+        center[2] + dist * 0.45f,
+    };
+
+    RenderOptions opts;
+    opts.width              = width;
+    opts.height             = height;
+    opts.raymarch_steps     = 16;
+    opts.max_chunk_vertices = 2;
+    opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
+    render_preview_png(output_path, path, eye, center, opts);
+}
+
 // Camera almost parallel to a long straight bead — grazing-angle repro.
 // Dropouts show as the bead thinning / breaking up toward the far end.
 inline void render_grazing_preview(const std::filesystem::path& output_path,
@@ -568,8 +611,10 @@ inline libvgcode::GCodeInputData make_zigzag_path(int segments = 16,
                                                   float seg_len = 2.5f,
                                                   float half_angle_deg = 15.f)
 {
+    // GCodeProcessor emits a DUPLICATE vertex at nearly every G1 boundary —
+    // reproduce that here (zero-length edges) or the scene lies about real data.
     libvgcode::GCodeInputData data;
-    data.vertices.reserve(static_cast<size_t>(segments) + 1);
+    data.vertices.reserve(2 * static_cast<size_t>(segments) + 1);
     const float a = half_angle_deg * libvgcode::PI / 180.f;
     float x = -0.5f * static_cast<float>(segments) * seg_len * std::cos(a);
     float y = 0.f;
@@ -579,6 +624,7 @@ inline libvgcode::GCodeInputData make_zigzag_path(int segments = 16,
         x += seg_len * std::cos(dir);
         y += seg_len * std::sin(dir);
         data.vertices.push_back(extrude_vertex({ x, y, 0.f }));
+        data.vertices.push_back(extrude_vertex({ x, y, 0.f })); // g-code boundary duplicate
     }
     return data;
 }
@@ -608,6 +654,342 @@ inline void render_zigzag_preview(const std::filesystem::path& output_path,
     opts.width      = width;
     opts.height     = height;
     opts.px_per_mm  = 60.f;
+    opts.cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
+    render_preview_png(output_path, path, eye, center, opts);
+}
+
+// Near-reversal joints stress the bisector span clips: an unstable ownership
+// plane can discard most or all of one neighboring chunk.
+inline void render_acute_transition_preview(const std::filesystem::path& output_path,
+                                            int width = 1280,
+                                            int height = 960)
+{
+    const libvgcode::GCodeInputData path = make_zigzag_path(12, 3.f, 82.f);
+    const size_t mid = path.vertices.size() / 2;
+    const libvgcode::PathVertex& mid_v = path.vertices[mid];
+    const libvgcode::Vec3 center = { mid_v.position[0], mid_v.position[1], extrusion_render_z(mid_v) };
+    const libvgcode::Vec3 eye    = { center[0] + 1.f, center[1] - 8.f, center[2] + 10.f };
+
+    RenderOptions opts;
+    opts.width              = width;
+    opts.height             = height;
+    opts.raymarch_steps     = 16;
+    opts.max_chunk_vertices = 4;
+    opts.px_per_mm          = 80.f;
+    opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
+    render_preview_png(output_path, path, eye, center, opts);
+}
+
+// Straight line forced into many chunks (max 6 verts) viewed at a shallow
+// angle along its length — reproduces per-chunk-boundary dimples/holes seen
+// on top surfaces in the app.
+inline void render_chunked_line_preview(const std::filesystem::path& output_path,
+                                        int width = 1280,
+                                        int height = 960)
+{
+    const libvgcode::GCodeInputData path = make_long_straight_path(30, 30.f);
+    const libvgcode::PathVertex& near_v = path.vertices.back();
+    const libvgcode::PathVertex& far_v  = path.vertices.front();
+
+    const libvgcode::Vec3 center = {
+        far_v.position[0] + 12.f,
+        far_v.position[1],
+        extrusion_render_z(far_v),
+    };
+    // Shallow view along the line, slightly off axis — like looking across a
+    // top surface in the app.
+    const libvgcode::Vec3 eye = {
+        near_v.position[0] + 6.f,
+        near_v.position[1] + 2.5f,
+        extrusion_render_z(near_v) + 3.5f,
+    };
+
+    RenderOptions opts;
+    opts.width              = width;
+    opts.height             = height;
+    opts.raymarch_steps     = 13;   // match the app screenshot
+    opts.max_chunk_vertices = 6;    // boundary every 5 edges
+    opts.px_per_mm          = 40.f;
+    opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
+    render_preview_png(output_path, path, eye, center, opts);
+}
+
+// Same multi-chunk straight line, but viewed top-down/oblique across its
+// length (like the app's print preview camera) instead of grazing along it —
+// all chunk boundaries sit side-by-side across the frame, at a scale close
+// to what a real infill/wall line looks like on screen.
+inline void render_chunk_row_preview(const std::filesystem::path& output_path,
+                                     int width = 1280,
+                                     int height = 960)
+{
+    const libvgcode::GCodeInputData path = make_long_straight_path(30, 12.f);
+    const size_t mid = path.vertices.size() / 2;
+    const libvgcode::PathVertex& mid_v = path.vertices[mid];
+
+    const libvgcode::Vec3 center = { mid_v.position[0], mid_v.position[1], extrusion_render_z(mid_v) };
+    const libvgcode::Vec3 eye    = { center[0], center[1] - 4.f, center[2] + 3.f };
+
+    RenderOptions opts;
+    opts.width              = width;
+    opts.height             = height;
+    opts.raymarch_steps     = 6;
+    opts.max_chunk_vertices = 6;    // boundary every 5 edges -> 6 chunks across 12mm
+    opts.px_per_mm          = 90.f;
+    opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
+    render_preview_png(output_path, path, eye, center, opts);
+}
+
+// Arachne-style ring: closed circle with the extrusion width oscillating per
+// vertex. Constant-radius edges render width steps as "fish scale" seams at
+// every joint; tapered edges must render it seamlessly.
+inline libvgcode::GCodeInputData make_variable_width_ring(int segments = 48,
+                                                          float radius = 8.f)
+{
+    libvgcode::GCodeInputData data;
+    data.vertices.reserve(static_cast<size_t>(segments) + 1);
+    for (int i = 0; i <= segments; ++i) {
+        const float a = 2.f * libvgcode::PI * static_cast<float>(i % segments) / static_cast<float>(segments);
+        const float w = 0.45f + 0.25f * std::sin(a * 5.f);
+        data.vertices.push_back(extrude_vertex({ radius * std::cos(a), radius * std::sin(a), 0.f }, 0.2f, w));
+    }
+    return data;
+}
+
+inline void render_variable_width_preview(const std::filesystem::path& output_path,
+                                          int width = 1280,
+                                          int height = 960)
+{
+    const libvgcode::GCodeInputData path = make_variable_width_ring();
+
+    const libvgcode::Vec3 center = { 0.f, 0.f, -0.1f };
+    const libvgcode::Vec3 eye    = { 2.f, -14.f, 12.f };
+
+    RenderOptions opts;
+    opts.width      = width;
+    opts.height     = height;
+    opts.px_per_mm  = 55.f;
+    render_preview_png(output_path, path, eye, center, opts);
+}
+
+// Arachne support-interface patch: parallel lines whose width swings per
+// vertex (0.38..0.68, as real LINE_WIDTH logs show), short edges, g-code
+// boundary duplicates. Real prints show artifacts concentrated on these
+// surfaces; constant-width scenes cannot reproduce them.
+inline libvgcode::GCodeInputData make_var_width_field_path(int lines = 14,
+                                                           float line_length = 16.f,
+                                                           float spacing = 0.55f)
+{
+    libvgcode::GCodeInputData data;
+    const int edges_per_line = 20;
+    for (int l = 0; l < lines; ++l) {
+        const float y  = static_cast<float>(l) * spacing;
+        const float x0 = (l % 2 == 0) ? -0.5f * line_length : 0.5f * line_length;
+        const float dx = (l % 2 == 0) ? line_length : -line_length;
+        libvgcode::PathVertex hop = extrude_vertex({ x0, y, 0.f });
+        hop.type = libvgcode::EMoveType::Travel;
+        data.vertices.push_back(hop);
+        for (int e = 1; e <= edges_per_line; ++e) {
+            const float t = static_cast<float>(e) / static_cast<float>(edges_per_line);
+            // Per-vertex width wobble, different phase per line.
+            const float w = 0.53f + 0.15f * std::sin(t * 19.f + static_cast<float>(l) * 2.1f);
+            const libvgcode::Vec3 p = { x0 + dx * t, y, 0.f };
+            data.vertices.push_back(extrude_vertex(p, 0.2f, w));
+            if (e < edges_per_line)
+                data.vertices.push_back(extrude_vertex(p, 0.2f, w)); // g-code boundary duplicate
+        }
+    }
+    return data;
+}
+
+// Oblique app-like view (~40 deg elevation) at app-like settings.
+inline void render_var_width_field_preview(const std::filesystem::path& output_path,
+                                           int width = 1280,
+                                           int height = 960)
+{
+    const libvgcode::GCodeInputData path = make_var_width_field_path();
+
+    const libvgcode::Vec3 center = { 0.f, 3.5f, 0.f };
+    const libvgcode::Vec3 eye    = { 3.f, -4.5f, 7.f };
+
+    RenderOptions opts;
+    opts.width              = width;
+    opts.height             = height;
+    opts.raymarch_steps     = 16;   // app default
+    opts.max_chunk_vertices = 14;   // matches the app bug report
+    opts.px_per_mm          = 90.f;
+    opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
+    render_preview_png(output_path, path, eye, center, opts);
+}
+
+// Minimal OrcaSlicer G-code loader (G90 abs XY / M83 rel E assumed): parses
+// G0/G1 moves plus the "; FEATURE:", "; LINE_WIDTH:", "; LAYER_HEIGHT:"
+// annotations. Emits a vertex PAIR per move exactly like GCodeProcessor —
+// the duplicate vertex at every G1 boundary is what shreds chunks in the
+// app, so real-data scenes must have them.
+inline libvgcode::GCodeInputData load_gcode_paths(const std::filesystem::path& gcode_path)
+{
+    std::ifstream in(gcode_path);
+    if (!in)
+        throw std::runtime_error("cannot open gcode file: " + gcode_path.string());
+
+    auto role_from = [](const std::string& s) {
+        using R = libvgcode::EGCodeExtrusionRole;
+        if (s.find("Outer wall") != std::string::npos)      return R::ExternalPerimeter;
+        if (s.find("Inner wall") != std::string::npos)      return R::Perimeter;
+        if (s.find("Overhang") != std::string::npos)        return R::OverhangPerimeter;
+        if (s.find("Sparse infill") != std::string::npos)   return R::InternalInfill;
+        if (s.find("Internal solid") != std::string::npos)  return R::SolidInfill;
+        if (s.find("Top surface") != std::string::npos)     return R::TopSolidInfill;
+        if (s.find("Bottom surface") != std::string::npos)  return R::SolidInfill;
+        if (s.find("Bridge") != std::string::npos)          return R::BridgeInfill;
+        if (s.find("Gap infill") != std::string::npos)      return R::GapFill;
+        if (s.find("Brim") != std::string::npos)            return R::Skirt;
+        if (s.find("Skirt") != std::string::npos)           return R::Skirt;
+        if (s.find("Support") != std::string::npos)         return R::SupportMaterial;
+        return R::Custom;
+    };
+
+    libvgcode::GCodeInputData data;
+    float x = 0.f, y = 0.f, z = 0.f;
+    float width = 0.42f, height = 0.2f;
+    libvgcode::EGCodeExtrusionRole role = libvgcode::EGCodeExtrusionRole::Custom;
+    uint32_t layer = 0;
+    uint32_t gcode_line = 0;
+    // Machine start g-code purges with G91 blocks and off-bed coordinates —
+    // emit vertices only for the print body (after the first CHANGE_LAYER).
+    bool in_body = false;
+    bool relative_xyz = false;
+
+    auto push_pair = [&](const libvgcode::Vec3& a, const libvgcode::Vec3& b, libvgcode::EMoveType type) {
+        for (const libvgcode::Vec3& p : { a, b }) {
+            libvgcode::PathVertex v;
+            v.position = p;
+            v.height   = (type == libvgcode::EMoveType::Extrude) ? height : 0.0f;
+            v.width    = (type == libvgcode::EMoveType::Extrude) ? width : 0.0f;
+            v.type     = type;
+            v.role     = role;
+            v.layer_id = layer;
+            v.gcode_id = gcode_line;
+            data.vertices.push_back(v);
+        }
+    };
+
+    std::string line;
+    while (std::getline(in, line)) {
+        ++gcode_line;
+        // Trim leading whitespace.
+        size_t b = line.find_first_not_of(" \t");
+        if (b == std::string::npos)
+            continue;
+        if (line[b] == ';') {
+            const std::string c = line.substr(b);
+            auto val_after = [&](const char* key) -> float {
+                const size_t k = c.find(key);
+                return (k == std::string::npos) ? NAN : std::strtof(c.c_str() + k + std::strlen(key), nullptr);
+            };
+            if (c.rfind("; FEATURE:", 0) == 0 || c.rfind(";TYPE:", 0) == 0)
+                role = role_from(c);
+            else if (!std::isnan(val_after("LINE_WIDTH:")))
+                width = val_after("LINE_WIDTH:");
+            else if (!std::isnan(val_after("LAYER_HEIGHT:")))
+                height = val_after("LAYER_HEIGHT:");
+            else if (c.find("CHANGE_LAYER") != std::string::npos) {
+                ++layer;
+                in_body = true;
+            }
+            continue;
+        }
+        if (line.compare(b, 3, "G90") == 0) { relative_xyz = false; continue; }
+        if (line.compare(b, 3, "G91") == 0) { relative_xyz = true; continue; }
+        if (line.compare(b, 3, "G1 ") != 0 && line.compare(b, 3, "G0 ") != 0)
+            continue;
+        if (relative_xyz)
+            continue; // start-gcode dance; the first body move re-syncs absolute XY
+        float nx = x, ny = y, nz = z, e = 0.f;
+        bool has_xy = false, has_e = false;
+        const char* p = line.c_str() + b + 2;
+        while (*p != '\0' && *p != ';') {
+            const char axis = *p;
+            char* endp = nullptr;
+            switch (axis) {
+            case 'X': nx = std::strtof(p + 1, &endp); has_xy = true; break;
+            case 'Y': ny = std::strtof(p + 1, &endp); has_xy = true; break;
+            case 'Z': nz = std::strtof(p + 1, &endp); break;
+            case 'E': e = std::strtof(p + 1, &endp); has_e = true; break;
+            case 'F': std::strtof(p + 1, &endp); break;
+            default: endp = nullptr; break;
+            }
+            p = (endp != nullptr) ? endp : p + 1;
+            while (*p == ' ')
+                ++p;
+        }
+        const libvgcode::Vec3 from = { x, y, z };
+        const libvgcode::Vec3 to   = { nx, ny, nz };
+        if (!in_body) {
+            x = nx; y = ny; z = nz;
+            continue;
+        }
+        if (has_xy && has_e && e > 0.f)
+            push_pair(from, to, libvgcode::EMoveType::Extrude);
+        else if (has_xy && !has_e)
+            push_pair(from, to, libvgcode::EMoveType::Travel);
+        // Wipe/retract/unretract are outside this minimal extrusion loader.
+        x = nx; y = ny; z = nz;
+    }
+    return data;
+}
+
+// Render a real G-code file from an oblique app-like viewpoint at app-default
+// settings — the acceptance scene for "no lines showing through others at
+// wrong depth" on production data.
+inline void render_gcode_file_preview(const std::filesystem::path& gcode_path,
+                                      const std::filesystem::path& output_path,
+                                      int width = 1600,
+                                      int height = 1200)
+{
+    const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
+
+    size_t n_extrude = 0;
+    for (const libvgcode::PathVertex& v : path.vertices)
+        if (v.type == libvgcode::EMoveType::Extrude)
+            ++n_extrude;
+    std::printf("gcode scene: %zu vertices (%zu extrude)\n", path.vertices.size(), n_extrude);
+
+    libvgcode::Vec3 bb_min = { 1e9f, 1e9f, 1e9f };
+    libvgcode::Vec3 bb_max = { -1e9f, -1e9f, -1e9f };
+    for (const libvgcode::PathVertex& v : path.vertices) {
+        if (v.type != libvgcode::EMoveType::Extrude)
+            continue;
+        for (int i = 0; i < 3; ++i) {
+            bb_min[i] = std::min(bb_min[i], v.position[i]);
+            bb_max[i] = std::max(bb_max[i], v.position[i]);
+        }
+    }
+    const libvgcode::Vec3 center = {
+        0.5f * (bb_min[0] + bb_max[0]),
+        0.5f * (bb_min[1] + bb_max[1]),
+        0.5f * (bb_min[2] + bb_max[2]),
+    };
+    const float dx = bb_max[0] - bb_min[0];
+    const float dy = bb_max[1] - bb_min[1];
+    const float diag = std::max(std::sqrt(dx * dx + dy * dy), 1.f);
+    std::printf("gcode scene: bbox (%.2f %.2f %.2f)-(%.2f %.2f %.2f) diag %.2f\n",
+                bb_min[0], bb_min[1], bb_min[2], bb_max[0], bb_max[1], bb_max[2], diag);
+    // Perspective FOV is PI*0.12 (~21.6 deg): the whole part fits at an eye
+    // distance of ~2.6 diagonals.
+    const libvgcode::Vec3 eye = {
+        center[0] + 0.02f * diag,
+        center[1] - 0.02f * diag,
+        center[2] + 2.6f * diag,
+    };
+
+    RenderOptions opts;
+    opts.width              = width;
+    opts.height             = height;
+    opts.raymarch_steps     = 16;   // app default
+    opts.max_chunk_vertices = 24;   // app default
+    opts.px_per_mm          = static_cast<float>(height) / diag;
+    opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
     render_preview_png(output_path, path, eye, center, opts);
 }
 
@@ -632,9 +1014,12 @@ inline void render_zigzag_closeup_preview(const std::filesystem::path& output_pa
     };
 
     RenderOptions opts;
-    opts.width      = width;
-    opts.height     = height;
-    opts.px_per_mm  = 500.f;
+    opts.width              = width;
+    opts.height             = height;
+    opts.px_per_mm          = 500.f;
+    // Force a chunk boundary at every bend.
+    opts.max_chunk_vertices = 4;
+    opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
     render_preview_png(output_path, path, eye, center, opts);
 }
 

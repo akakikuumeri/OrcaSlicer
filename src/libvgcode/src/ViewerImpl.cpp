@@ -1009,18 +1009,22 @@ static float extrusion_polyline_step_mm(size_t i, const std::vector<PathVertex>&
     return 0.0f;
 }
 
-static float vertex_joint_angle_rad(size_t j, const std::vector<PathVertex>& vertices, const BitSet<>& valid_lines_bitset)
+static float edge_joint_angle_rad(size_t prev_edge, size_t next_edge,
+                                  const std::vector<PathVertex>& vertices,
+                                  const BitSet<>& valid_lines_bitset)
 {
-    if (j == 0 || j + 1 >= vertices.size())
+    if (prev_edge + 1 >= vertices.size() || next_edge + 1 >= vertices.size())
         return 0.0f;
-    if (!valid_lines_bitset[j - 1] || !valid_lines_bitset[j])
+    if (!valid_lines_bitset[prev_edge] || !valid_lines_bitset[next_edge])
         return 0.0f;
-    if (vertices[j - 1].type != EMoveType::Extrude || vertices[j].type != EMoveType::Extrude ||
-        vertices[j + 1].type != EMoveType::Extrude)
+    if (vertices[prev_edge].type != EMoveType::Extrude ||
+        vertices[prev_edge + 1].type != EMoveType::Extrude ||
+        vertices[next_edge].type != EMoveType::Extrude ||
+        vertices[next_edge + 1].type != EMoveType::Extrude)
         return 0.0f;
 
-    const Vec3 prev_line = vertices[j].position - vertices[j - 1].position;
-    const Vec3 this_line = vertices[j + 1].position - vertices[j].position;
+    const Vec3 prev_line = vertices[prev_edge + 1].position - vertices[prev_edge].position;
+    const Vec3 this_line = vertices[next_edge + 1].position - vertices[next_edge].position;
     const float cross_xy = prev_line[0] * this_line[1] - prev_line[1] * this_line[0];
     const float dotp_xy  = prev_line[0] * this_line[0] + prev_line[1] * this_line[1];
     return std::atan2(cross_xy, dotp_xy);
@@ -1390,65 +1394,119 @@ void ViewerImpl::update_enabled_entities()
         m_settings.extrusion_render.max_chunk_vertices, 2, static_cast<int>(MAX_CHUNK_VERTICES_HARD)));
 
     // Merge consecutive edges into polyline chunks.
-    auto can_extend_chunk = [&](uint32_t chunk_start, uint32_t chunk_count, uint32_t next_edge) -> bool {
+    // Returns 0 when the chunk can extend; otherwise the break cause.
+    // 1 = edge-index gap (skipped/interleaved vertex), 2 = sharp bend,
+    // 3 = width/height change, 4 = max chunk verts, 5 = polyline broken
+    // (invalid edge / no continuation), 6 = move-type change.
+    auto chunk_break_cause = [&](uint32_t chunk_start, uint32_t chunk_count,
+                                 uint32_t prev_edge, uint32_t next_edge) -> uint32_t {
         if (chunk_count >= max_chunk_vertices)
-            return false;
+            return 4u;
         const uint32_t last_v = chunk_start + chunk_count - 1;
-        if (next_edge != last_v)
-            return false;
+        if (next_edge != last_v) {
+            // GCodeProcessor emits a duplicate vertex at nearly every G1
+            // boundary; the zero-length edge is invalid and would otherwise
+            // shred every polyline into single-edge chunks. Bridge the gap
+            // when every skipped vertex is a same-type duplicate sitting on
+            // the path (the shader skips the degenerate edges).
+            if (next_edge < last_v || next_edge - last_v + chunk_count >= max_chunk_vertices)
+                return 1u;
+            for (uint32_t v = last_v; v < next_edge; ++v) {
+                if (m_vertices[v + 1].type != m_vertices[chunk_start].type ||
+                    position_distance_mm(m_vertices[v], m_vertices[v + 1]) >= EXTRUSION_JUNCTION_EPSILON_MM)
+                    return 1u;
+            }
+        }
         const uint32_t next_v = next_edge + 1;
         if (next_v >= m_positions_cpu.size())
-            return false;
+            return 5u;
         if (!m_valid_lines_bitset[next_edge])
-            return false;
+            return 5u;
 
         const PathVertex& v_last = m_vertices[last_v];
         const PathVertex& v_next = m_vertices[next_v];
         if (v_last.type != v_next.type)
-            return false;
+            return 6u;
         if (v_last.is_extrusion()) {
             if (!extrusion_polyline_continues(next_v, m_vertices, m_valid_lines_bitset))
-                return false;
+                return 5u;
             // Don't merge hanging-circle beads with normal cross-sections.
             if (hwa_hanging_circle(m_hwa_cpu[last_v]) != hwa_hanging_circle(m_hwa_cpu[next_v]))
-                return false;
-            const float joint = vertex_joint_angle_rad(next_v - 1, m_vertices, m_valid_lines_bitset);
+                return 5u;
+            // Compare actual drawable edges. Real G-code usually inserts a
+            // zero-length duplicate edge between them, so next_edge - 1 is
+            // invalid and made the old adjacent-index angle test return zero.
+            const float joint = edge_joint_angle_rad(prev_edge, next_edge, m_vertices, m_valid_lines_bitset);
             if (std::abs(joint) >= CHUNK_SPLIT_ANGLE_RAD)
-                return false;
+                return 2u;
             if (chunk_hw_changed(m_hwa_cpu[last_v], m_hwa_cpu[next_v]))
-                return false;
+                return 3u;
         }
-        return true;
+        return 0u;
     };
 
     for (size_t e = 0; e < edge_starts.size(); ++e) {
         const uint32_t start = edge_starts[e].idx;
         uint32_t count = 2;
+        uint32_t break_cause = 0;
 
         while (e + 1 < edge_starts.size()) {
+            const uint32_t prev_edge = edge_starts[e].idx;
             const uint32_t next_edge = edge_starts[e + 1].idx;
-            if (!can_extend_chunk(start, count, next_edge))
+            break_cause = chunk_break_cause(start, count, prev_edge, next_edge);
+            if (break_cause != 0)
                 break;
-            ++count;
+            // Absorbs bridged duplicate vertices too (chunk spans start..next_edge+1).
+            count = next_edge + 2 - start;
             ++e;
         }
 
-        uint32_t ext_bits = 0;
+        // Neighbor extension counts (3 bits each): walk past the boundary,
+        // hopping zero-length duplicates, until ~2 bead-widths of real path
+        // are covered (cap 7 vertices). A bead's surface near a junction is
+        // shaped by every edge within its radius, and the shader's junction
+        // overlap collar extends one bead radius past the boundary plane —
+        // context must reach one radius further still, or the union's
+        // terminal cap distorts the surface inside the collar.
         const PathVertex& sv = m_vertices[start];
         const uint32_t last_v = start + count - 1;
-        if (sv.is_extrusion()) {
-            if (extrusion_polyline_continues(start, m_vertices, m_valid_lines_bitset))
-                ext_bits |= 1u;
-            if (last_v + 1 < m_vertices.size() && m_vertices[last_v + 1].type == EMoveType::Extrude &&
-                extrusion_polyline_continues(last_v + 1, m_vertices, m_valid_lines_bitset))
-                ext_bits |= 2u;
+        const float reach_mm = 2.0f * std::max(m_hwa_cpu[start][0] * m_settings.extrusion_render.height_scale,
+                                               m_hwa_cpu[start][1] * m_settings.extrusion_render.width_scale);
+        auto ext_count = [&](uint32_t boundary_v, bool backward) -> uint32_t {
+            uint32_t ext = 0;
+            float covered = 0.0f;
+            uint32_t j = boundary_v;
+            while (ext < 7 && covered < reach_mm) {
+                if (backward ? (j == 0) : (j + 1 >= m_vertices.size()))
+                    break;
+                const uint32_t next = backward ? j - 1 : j + 1;
+                if (m_vertices[next].type != sv.type)
+                    break;
+                const float len = position_distance_mm(m_vertices[j], m_vertices[next]);
+                if (len >= EXTRUSION_JUNCTION_EPSILON_MM) {
+                    if (!m_valid_lines_bitset[backward ? next : j])
+                        break;
+                    if (sv.is_extrusion() &&
+                        !extrusion_polyline_continues(backward ? j : next, m_vertices, m_valid_lines_bitset))
+                        break;
+                    covered += len;
+                }
+                j = next;
+                ++ext;
+            }
+            return covered > 0.0f ? ext : 0;
+        };
+        uint32_t ext_before = ext_count(start, true);
+        uint32_t ext_after  = ext_count(last_v, false);
+        // The shader's per-ray edge mask is 32-bit: cap extended vertices at 32.
+        const uint32_t ext_budget = count < 32u ? 32u - count : 0u;
+        if (ext_before + ext_after > ext_budget) {
+            ext_before = std::min(ext_before, ext_budget / 2u);
+            ext_after  = std::min(ext_after, ext_budget - ext_before);
         }
-        else {
-            if (start > 0 && m_vertices[start - 1].type == sv.type && m_valid_lines_bitset[start - 1])
-                ext_bits |= 1u;
-            if (last_v + 1 < m_vertices.size() && m_vertices[last_v + 1].type == sv.type && m_valid_lines_bitset[last_v])
-                ext_bits |= 2u;
-        }
+        uint32_t ext_bits = ext_before | (ext_after << 3u);
+        // Break cause kept in bits 6+ for future diagnostics (unused by shaders).
+        ext_bits |= break_cause << 6u;
         emit_chunk(start, count, ext_bits, start);
     }
 
@@ -1529,59 +1587,6 @@ void ViewerImpl::update_colors_texture()
 }
 
 
-// Color-keyed dither tie-break: within each layer, every distinct rendered
-// color gets a small extra Z lift, in order of first appearance (≈ print
-// order). Same-color overlaps stay exactly coincident, so their z-fighting is
-// invisible; different-color overlaps resolve to the later color on top
-// instead of shimmering. Re-baked whenever vertex colors change (view mode).
-void ViewerImpl::update_color_order_lifts()
-{
-    static constexpr float LIFT_FRAC      = 0.05f; // of bead height per color step
-    static constexpr int   MAX_LIFT_STEPS = 5;     // cap the total at 25 %
-
-    if (m_vertices.empty() || m_positions_cpu.size() != m_vertices.size())
-        return;
-
-    std::vector<Vec4> lifted = m_positions_cpu;
-    uint32_t curr_layer = std::numeric_limits<uint32_t>::max();
-    std::vector<float> layer_colors; // distinct colors, first-seen order
-    for (size_t i = 0; i < m_vertices.size(); ++i) {
-        const PathVertex& v = m_vertices[i];
-        if (v.type != EMoveType::Extrude || v.height <= 0.0f)
-            continue;
-        if (v.layer_id != curr_layer) {
-            curr_layer = v.layer_id;
-            layer_colors.clear();
-        }
-        const float color = m_vertices_colors[i];
-        int idx = -1;
-        for (size_t c = 0; c < layer_colors.size(); ++c) {
-            if (layer_colors[c] == color) {
-                idx = static_cast<int>(c);
-                break;
-            }
-        }
-        if (idx < 0) {
-            idx = static_cast<int>(layer_colors.size());
-            layer_colors.push_back(color);
-        }
-        const int steps = std::min(idx, MAX_LIFT_STEPS);
-        if (steps > 0)
-            lifted[i][2] += static_cast<float>(steps) * LIFT_FRAC * v.height;
-    }
-
-#ifdef ENABLE_OPENGL_ES
-    m_texture_data.set_positions(lifted);
-#else
-    if (m_positions_buf_id == 0)
-        return;
-    m_positions_tex_size = lifted.size() * sizeof(Vec4);
-    glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_positions_buf_id));
-    glsafe(glBufferData(GL_TEXTURE_BUFFER, lifted.size() * sizeof(Vec4), lifted.data(), GL_STATIC_DRAW));
-    glsafe(glBindBuffer(GL_TEXTURE_BUFFER, 0));
-#endif // ENABLE_OPENGL_ES
-}
-
 void ViewerImpl::update_colors()
 {
 
@@ -1607,7 +1612,6 @@ void ViewerImpl::update_colors()
         m_vertices_colors[i] = encode_color(get_vertex_color(m_vertices[i]));
 
     update_colors_texture();
-    update_color_order_lifts();
     m_settings.update_colors = false;
 }
 
@@ -2327,10 +2331,10 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     if (m_uni_segments_ray_steps_id != -1)
         glsafe(glUniform1i(m_uni_segments_ray_steps_id, ray_steps));
 
-    // Raymarch AABBs: draw front faces → rasterized depth is the ray entry
-    // point, so the conservative-depth declaration (depth_greater) lets the
-    // GPU early-Z-cull boxes hidden behind already-drawn geometry. The vertex
-    // shader mirrors the cube when the camera is inside a proxy box.
+    // Raymarch AABBs through their front faces, making the rasterized fragment
+    // correspond to the ray entry point. We intentionally do not promise
+    // conservative depth: boundary rays can start inside the SDF and find
+    // their visible surface before that entry point.
     GLint curr_cull_face_mode = GL_BACK;
     glsafe(glGetIntegerv(GL_CULL_FACE_MODE, &curr_cull_face_mode));
     glsafe(glEnable(GL_CULL_FACE));
