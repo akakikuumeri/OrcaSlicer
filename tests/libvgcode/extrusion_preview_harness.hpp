@@ -1271,6 +1271,71 @@ inline void run_profile_extreme(int layers = 150, float spacing = 0.45f, int ray
                 layers, spacing, raymarch_steps, ms, ms > 0.0 ? 1000.0 / ms : 0.0);
 }
 
+// Benchmark a real g-code file: whole-part view plus a close zoom onto the
+// bbox center at ~mid-height, real desktop resolution — the same "lines
+// cover most of the screen" scenario as run_profile_extreme, but on actual
+// sliced geometry instead of a synthetic block.
+inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float close_half_h = 3.f,
+                                float offset_x = 0.f, float offset_y = 0.f)
+{
+    const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
+
+    size_t n_extrude = 0;
+    for (const libvgcode::PathVertex& v : path.vertices)
+        if (v.type == libvgcode::EMoveType::Extrude)
+            ++n_extrude;
+
+    libvgcode::Vec3 bb_min = { 1e9f, 1e9f, 1e9f };
+    libvgcode::Vec3 bb_max = { -1e9f, -1e9f, -1e9f };
+    for (const libvgcode::PathVertex& v : path.vertices) {
+        if (v.type != libvgcode::EMoveType::Extrude)
+            continue;
+        for (int i = 0; i < 3; ++i) {
+            bb_min[i] = std::min(bb_min[i], v.position[i]);
+            bb_max[i] = std::max(bb_max[i], v.position[i]);
+        }
+    }
+    const libvgcode::Vec3 center = {
+        0.5f * (bb_min[0] + bb_max[0]),
+        0.5f * (bb_min[1] + bb_max[1]),
+        0.5f * (bb_min[2] + bb_max[2]),
+    };
+    const float dx = bb_max[0] - bb_min[0];
+    const float dy = bb_max[1] - bb_min[1];
+    const float diag = std::max(std::sqrt(dx * dx + dy * dy), 1.f);
+    std::printf("gcode bench scene: %zu vertices (%zu extrude), bbox diag %.2f mm\n",
+                path.vertices.size(), n_extrude, diag);
+
+    RenderOptions opts;
+    opts.width          = 1920;
+    opts.height         = 1080;
+    opts.raymarch_steps = 16;
+    opts.cross_section  = libvgcode::EExtrusionCrossSection::Squeeze;
+
+    // Whole-part, perspective — same framing as render_gcode_file_preview.
+    {
+        const libvgcode::Vec3 eye = {
+            center[0] + 0.02f * diag, center[1] - 0.02f * diag, center[2] + 2.6f * diag,
+        };
+        opts.ortho = false;
+        opts.px_per_mm = static_cast<float>(opts.height) / diag;
+        const double ms = benchmark_scene_ms(path, eye, center, opts, "extrusion_preview_gcode_bench_whole.png");
+        std::printf("gcode bench: whole part %.2f ms/frame (%.1f fps)\n", ms, ms > 0.0 ? 1000.0 / ms : 0.0);
+    }
+
+    // Close zoom on the bbox center, straight down from above — worst case
+    // for overdraw, matching how a user actually zooms in on a dense area.
+    {
+        const libvgcode::Vec3 close_center = { center[0] + offset_x, center[1] + offset_y, center[2] };
+        const libvgcode::Vec3 close_eye    = { close_center[0], close_center[1] + 0.001f, close_center[2] + 0.5f * diag };
+        opts.ortho = true;
+        opts.ortho_half_h = close_half_h;
+        const double ms = benchmark_scene_ms(path, close_eye, close_center, opts, "extrusion_preview_gcode_bench_close.png");
+        std::printf("gcode bench: close zoom (half_h=%.1fmm) %.2f ms/frame (%.1f fps)\n",
+                    close_half_h, ms, ms > 0.0 ? 1000.0 / ms : 0.0);
+    }
+}
+
 // Benchmark the two views the app is slow in: zoomed close onto the block's
 // top surface (deep overdraw behind every pixel) and the whole bed in frame.
 inline void run_render_benchmark()

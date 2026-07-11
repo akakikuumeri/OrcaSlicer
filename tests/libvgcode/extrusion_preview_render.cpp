@@ -19,6 +19,10 @@ int main(int argc, char* argv[])
         std::filesystem::path gcode_out = "extrusion_preview_gcode.png";
         bool bench = false;
         bool profile_extreme = false;
+        std::filesystem::path gcode_bench;
+        float gcode_bench_half_h = 3.f;
+        float gcode_bench_offset_x = 0.f;
+        float gcode_bench_offset_y = 0.f;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -26,6 +30,14 @@ int main(int argc, char* argv[])
                 bench = true;
             else if (arg == "--profile-extreme")
                 profile_extreme = true;
+            else if (arg == "--gcode-bench" && i + 1 < argc)
+                gcode_bench = argv[++i];
+            else if (arg == "--gcode-bench-zoom" && i + 1 < argc)
+                gcode_bench_half_h = std::stof(argv[++i]);
+            else if (arg == "--gcode-bench-offset" && i + 2 < argc) {
+                gcode_bench_offset_x = std::stof(argv[++i]);
+                gcode_bench_offset_y = std::stof(argv[++i]);
+            }
             else if (arg == "--gcode" && i + 1 < argc)
                 gcode_in = argv[++i];
             else if (arg == "--gcode-out" && i + 1 < argc)
@@ -50,6 +62,10 @@ int main(int argc, char* argv[])
         }
         if (profile_extreme) {
             extrusion_preview::run_profile_extreme();
+            return 0;
+        }
+        if (!gcode_bench.empty()) {
+            extrusion_preview::run_gcode_benchmark(gcode_bench, gcode_bench_half_h, gcode_bench_offset_x, gcode_bench_offset_y);
             return 0;
         }
 
