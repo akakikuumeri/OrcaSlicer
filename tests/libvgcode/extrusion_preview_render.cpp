@@ -106,6 +106,9 @@ int main(int argc, char* argv[])
         extrusion_preview::render_chunk_row_preview("extrusion_preview_chunk_row.png");
         std::cout << "Wrote extrusion_preview_chunk_row.png\n";
 
+        extrusion_preview::render_chunk_debug_tint_preview("extrusion_preview_chunk_debug_tint.png");
+        std::cout << "Wrote extrusion_preview_chunk_debug_tint.png\n";
+
         extrusion_preview::render_variable_width_preview("extrusion_preview_var_width.png");
         std::cout << "Wrote extrusion_preview_var_width.png\n";
 

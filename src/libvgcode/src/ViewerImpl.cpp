@@ -786,6 +786,11 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_segments_rim_id                    = glGetUniformLocation(m_segments_shader_id, "u_rim");
     m_uni_segments_window_reflection_id      = glGetUniformLocation(m_segments_shader_id, "u_window_reflection");
     m_uni_segments_lod_min_bead_px_id         = glGetUniformLocation(m_segments_shader_id, "u_lod_min_bead_px");
+    m_uni_segments_debug_chunk_tint_id        = glGetUniformLocation(m_segments_shader_id, "u_debug_chunk_tint");
+    m_uni_segments_instance_offset_id         = glGetUniformLocation(m_segments_shader_id, "u_instance_offset");
+    m_uni_segments_prev_depth_tex_id          = glGetUniformLocation(m_segments_shader_id, "prev_depth_tex");
+    m_uni_segments_use_depth_guard_id         = glGetUniformLocation(m_segments_shader_id, "u_use_depth_guard");
+    m_uni_segments_viewport_origin_id         = glGetUniformLocation(m_segments_shader_id, "u_viewport_origin");
     m_uni_segments_px_per_mm_id               = glGetUniformLocation(m_segments_shader_id, "u_px_per_mm");
     m_uni_segments_fs_camera_position_id     = glGetUniformLocation(m_segments_shader_id, "u_camera_position");
     m_uni_segments_ray_steps_id              = glGetUniformLocation(m_segments_shader_id, "u_ray_steps");
@@ -925,6 +930,9 @@ void ViewerImpl::reset()
     delete_buffers(m_enabled_options_buf_id);
     delete_textures(m_chunk_desc_tex_id);
     delete_buffers(m_chunk_desc_buf_id);
+    delete_textures(m_depth_guard_snapshot_tex_id);
+    m_depth_guard_snapshot_w = 0;
+    m_depth_guard_snapshot_h = 0;
     delete_textures(m_enabled_segments_tex_id);
     delete_buffers(m_enabled_segments_buf_id);
     delete_textures(m_colors_tex_id);
@@ -1579,7 +1587,7 @@ void ViewerImpl::update_enabled_entities()
     }
 
     const uint32_t max_chunk_vertices = static_cast<uint32_t>(std::clamp(
-        m_settings.extrusion_render.max_chunk_vertices, 2, static_cast<int>(MAX_CHUNK_VERTICES_HARD)));
+        m_settings.extrusion_render.max_chunk_vertices, 1, static_cast<int>(MAX_CHUNK_VERTICES_HARD)));
 
     // Merge consecutive edges into polyline chunks.
     // Returns 0 when the chunk can extend; otherwise the break cause.
@@ -1696,6 +1704,30 @@ void ViewerImpl::update_enabled_entities()
         ext_bits |= break_cause << 6u;
         emit_chunk(start, count, ext_bits, start);
     }
+
+#ifndef ENABLE_OPENGL_ES
+    // Depth-guard (see render_segments): sort chunks top-down by their AABB's
+    // top Z so the draw can be split into nearest-first buckets. Purely a
+    // draw-order change — same chunks, same per-chunk data, so the resolved
+    // depth test still picks the same final surface at every pixel and the
+    // image cannot change; only which instance index a given chunk lands at
+    // does (this reorders the debug_chunk_tint striping pattern too).
+    {
+        std::vector<uint32_t> order(enabled_chunks.size());
+        std::iota(order.begin(), order.end(), 0u);
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            return chunk_descs[a].t[1][2] > chunk_descs[b].t[1][2];
+        });
+        std::vector<UVec4> sorted_chunks(enabled_chunks.size());
+        std::vector<ChunkDesc> sorted_descs(chunk_descs.size());
+        for (uint32_t i = 0; i < order.size(); ++i) {
+            sorted_chunks[i] = enabled_chunks[order[i]];
+            sorted_descs[i]  = chunk_descs[order[i]];
+        }
+        enabled_chunks = std::move(sorted_chunks);
+        chunk_descs    = std::move(sorted_descs);
+    }
+#endif // ENABLE_OPENGL_ES
 
 #ifdef ENABLE_OPENGL_ES
     std::vector<uint32_t> enabled_segments_legacy;
@@ -1977,7 +2009,7 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     const float old_cap_radius_scale = m_settings.extrusion_render.cap_radius_scale;
     m_settings.extrusion_render = settings;
     m_settings.extrusion_render.raymarch_steps = std::clamp(m_settings.extrusion_render.raymarch_steps, 6, 32);
-    m_settings.extrusion_render.max_chunk_vertices = std::clamp(m_settings.extrusion_render.max_chunk_vertices, 2,
+    m_settings.extrusion_render.max_chunk_vertices = std::clamp(m_settings.extrusion_render.max_chunk_vertices, 1,
         static_cast<int>(MAX_CHUNK_VERTICES_HARD));
     m_settings.extrusion_render.cap_radius_scale = std::clamp(m_settings.extrusion_render.cap_radius_scale, 0.25f, 4.0f);
     m_settings.extrusion_render.rect_chamfer = std::clamp(m_settings.extrusion_render.rect_chamfer, 0.0f, 1.0f);
@@ -2526,6 +2558,8 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         glsafe(glUniform1f(m_uni_segments_window_reflection_id, er.window_reflection ? 1.0f : 0.0f));
     if (m_uni_segments_lod_min_bead_px_id != -1)
         glsafe(glUniform1f(m_uni_segments_lod_min_bead_px_id, er.lod_min_bead_px));
+    if (m_uni_segments_debug_chunk_tint_id != -1)
+        glsafe(glUniform1f(m_uni_segments_debug_chunk_tint_id, er.debug_chunk_tint ? 1.0f : 0.0f));
     if (m_uni_segments_px_per_mm_id != -1)
         glsafe(glUniform1f(m_uni_segments_px_per_mm_id, m_screen_px_per_mm));
     glsafe(glUniform3fv(m_uni_segments_fs_camera_position_id, 1, camera_position.data()));
@@ -2582,7 +2616,55 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_chunk_desc_tex_id));
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, m_chunk_desc_buf_id));
 
-    m_segment_template.render(m_enabled_segments_count);
+    // Depth-guard: chunks are sorted top-down (update_enabled_entities), so
+    // draw them in fixed-size buckets, nearest-first. From the 2nd bucket on,
+    // snapshot the depth buffer resolved by all earlier (nearer) buckets and
+    // let the fragment shader discard fragments that cannot beat it before
+    // paying for the raymarch (see NOTES.md "Performance"). Single-bucket
+    // scenes (most of the test suite) take the exact same path as before,
+    // with the guard uniform simply left off.
+    static constexpr size_t DEPTH_GUARD_BUCKET_SIZE = 8192;
+
+    int curr_bound_tex5 = 0;
+    glsafe(glActiveTexture(GL_TEXTURE5));
+    glsafe(glGetIntegerv(GL_TEXTURE_BINDING_2D, &curr_bound_tex5));
+
+    GLint viewport[4] = { 0, 0, 0, 0 };
+    glsafe(glGetIntegerv(GL_VIEWPORT, viewport));
+    const bool multi_bucket = m_enabled_segments_count > DEPTH_GUARD_BUCKET_SIZE;
+    if (multi_bucket && (m_depth_guard_snapshot_tex_id == 0 ||
+        m_depth_guard_snapshot_w != viewport[2] || m_depth_guard_snapshot_h != viewport[3])) {
+        delete_textures(m_depth_guard_snapshot_tex_id);
+        glsafe(glGenTextures(1, &m_depth_guard_snapshot_tex_id));
+        glsafe(glBindTexture(GL_TEXTURE_2D, m_depth_guard_snapshot_tex_id));
+        glsafe(glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, viewport[2], viewport[3], 0,
+            GL_DEPTH_COMPONENT, GL_FLOAT, nullptr));
+        glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+        glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+        glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+        glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+        m_depth_guard_snapshot_w = viewport[2];
+        m_depth_guard_snapshot_h = viewport[3];
+    }
+    if (m_uni_segments_prev_depth_tex_id != -1)
+        glsafe(glUniform1i(m_uni_segments_prev_depth_tex_id, 5));
+    if (m_uni_segments_viewport_origin_id != -1)
+        glsafe(glUniform2i(m_uni_segments_viewport_origin_id, viewport[0], viewport[1]));
+
+    for (size_t offset = 0; offset < m_enabled_segments_count; offset += DEPTH_GUARD_BUCKET_SIZE) {
+        const size_t count = std::min(DEPTH_GUARD_BUCKET_SIZE, m_enabled_segments_count - offset);
+        const bool use_guard = multi_bucket && offset > 0;
+        if (use_guard) {
+            glsafe(glActiveTexture(GL_TEXTURE5));
+            glsafe(glBindTexture(GL_TEXTURE_2D, m_depth_guard_snapshot_tex_id));
+            glsafe(glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport[0], viewport[1], viewport[2], viewport[3]));
+        }
+        if (m_uni_segments_use_depth_guard_id != -1)
+            glsafe(glUniform1f(m_uni_segments_use_depth_guard_id, use_guard ? 1.0f : 0.0f));
+        if (m_uni_segments_instance_offset_id != -1)
+            glsafe(glUniform1i(m_uni_segments_instance_offset_id, static_cast<int>(offset)));
+        m_segment_template.render(count);
+    }
 #endif // ENABLE_OPENGL_ES
 
     glsafe(glCullFace(curr_cull_face_mode));
@@ -2591,6 +2673,8 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
 
     glsafe(glUseProgram(curr_shader));
 #ifndef ENABLE_OPENGL_ES
+    glsafe(glActiveTexture(GL_TEXTURE5));
+    glsafe(glBindTexture(GL_TEXTURE_2D, curr_bound_tex5));
     for (int i = 0; i < static_cast<int>(curr_bound_texture.size()); ++i) {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, curr_bound_texture[i]));

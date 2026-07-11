@@ -334,6 +334,7 @@ struct RenderOptions
     bool  ortho              = false;
     float ortho_half_h       = 10.f; // world mm of half the viewport height (ortho only)
     libvgcode::EExtrusionCrossSection cross_section = libvgcode::EExtrusionCrossSection::Oval;
+    bool  debug_chunk_tint   = false;
 };
 
 inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData& path_data,
@@ -360,6 +361,7 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.diffuse         = 0.72f;
     er.specular        = 0.4f;
     er.lod_min_bead_px = opts.lod_min_bead_px;
+    er.debug_chunk_tint = opts.debug_chunk_tint;
     viewer.set_extrusion_render_settings(er);
     // Ortho px_per_mm is exact — same convention as GCodeViewer (viewport px / near-plane width).
     float px_per_mm = opts.px_per_mm;
@@ -736,6 +738,33 @@ inline void render_chunk_row_preview(const std::filesystem::path& output_path,
     opts.max_chunk_vertices = 6;    // boundary every 5 edges -> 6 chunks across 12mm
     opts.px_per_mm          = 90.f;
     opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
+    render_preview_png(output_path, path, eye, center, opts);
+}
+
+// Same straight line as render_chunk_row_preview, but with max_chunk_vertices
+// pushed to its floor (single-edge chunks) and debug_chunk_tint on: every
+// second chunk instance should read visibly darker, giving a direct visual
+// check that both the "chunk down to 1" slider and the debug tint reach the
+// shader correctly.
+inline void render_chunk_debug_tint_preview(const std::filesystem::path& output_path,
+                                             int width = 1280,
+                                             int height = 960)
+{
+    const libvgcode::GCodeInputData path = make_long_straight_path(30, 12.f);
+    const size_t mid = path.vertices.size() / 2;
+    const libvgcode::PathVertex& mid_v = path.vertices[mid];
+
+    const libvgcode::Vec3 center = { mid_v.position[0], mid_v.position[1], extrusion_render_z(mid_v) };
+    const libvgcode::Vec3 eye    = { center[0], center[1] - 4.f, center[2] + 3.f };
+
+    RenderOptions opts;
+    opts.width              = width;
+    opts.height             = height;
+    opts.raymarch_steps     = 6;
+    opts.max_chunk_vertices = 1;    // single-edge chunks -> one tint stripe per edge
+    opts.px_per_mm          = 90.f;
+    opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
+    opts.debug_chunk_tint   = true;
     render_preview_png(output_path, path, eye, center, opts);
 }
 

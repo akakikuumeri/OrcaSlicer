@@ -3615,6 +3615,20 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             ImGui::TreePop();
         }
 
+        if (ImGui::TreeNode(into_u8(_u8L("Chunking (debug)")).c_str())) {
+            int max_chunk_vertices = er.max_chunk_vertices;
+            if (ImGui::SliderInt(into_u8(_u8L("Max chunk vertices")).c_str(), &max_chunk_vertices, 1, 24))
+                changed = true;
+            er.max_chunk_vertices = max_chunk_vertices;
+
+            bool debug_chunk_tint = er.debug_chunk_tint;
+            if (imgui.checkbox(_u8L("Darken every 2nd chunk"), debug_chunk_tint))
+                changed = true;
+            er.debug_chunk_tint = debug_chunk_tint;
+
+            ImGui::TreePop();
+        }
+
         ImGui::PopItemWidth();
         ImGui::Unindent(window_padding);
 

@@ -80,7 +80,8 @@ struct ExtrusionRenderSettings
 {
     // Maps to SDF raymarch step budget (higher = smoother silhouette, more GPU).
     int   raymarch_steps{ 16 };
-    // Max vertices per polyline chunk (2 = one edge, 24 = shader hard cap).
+    // Max vertices per polyline chunk (1 or 2 = one edge, since a chunk always
+    // holds at least one edge; 24 = shader hard cap).
     // Changing this rebuilds the GPU chunk list (cheap CPU pass, not every frame).
     int   max_chunk_vertices{ 24 };
     float cap_radius_scale{ 1.0f }; // AABB raymarch padding only; does not change bead width.
@@ -104,6 +105,9 @@ struct ExtrusionRenderSettings
     // Screen-space ambient occlusion (preview post-process)
     bool  ssao_enabled{ false };
     float ssao_intensity{ 0.55f };
+    // Debug: darken every second polyline chunk instance so chunk boundaries
+    // (and the effect of Max chunk vertices) are visible on screen.
+    bool  debug_chunk_tint{ false };
 };
 
 //

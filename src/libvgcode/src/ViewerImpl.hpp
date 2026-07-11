@@ -354,7 +354,12 @@ private:
     int m_uni_segments_rim_id{ -1 };
     int m_uni_segments_window_reflection_id{ -1 };
     int m_uni_segments_lod_min_bead_px_id{ -1 };
+    int m_uni_segments_debug_chunk_tint_id{ -1 };
     int m_uni_segments_px_per_mm_id{ -1 };
+    int m_uni_segments_instance_offset_id{ -1 };
+    int m_uni_segments_prev_depth_tex_id{ -1 };
+    int m_uni_segments_use_depth_guard_id{ -1 };
+    int m_uni_segments_viewport_origin_id{ -1 };
     int m_uni_segments_fs_camera_position_id{ -1 };
     int m_uni_segments_ray_steps_id{ -1 };
     int m_uni_segments_fs_view_matrix_id{ -1 };
@@ -492,6 +497,17 @@ private:
     //
     unsigned int m_chunk_desc_buf_id{ 0 };
     unsigned int m_chunk_desc_tex_id{ 0 };
+    //
+    // Depth-guard: enabled chunks are sorted top-down (by AABB top Z) in
+    // update_enabled_entities so render_segments can draw them in fixed-size
+    // buckets, nearest-first, snapshotting the depth buffer between buckets.
+    // Each bucket's fragment shader can then discard fragments that cannot
+    // possibly beat the already-resolved nearer buckets before paying for
+    // the raymarch. See NOTES.md "Performance".
+    //
+    unsigned int m_depth_guard_snapshot_tex_id{ 0 };
+    int m_depth_guard_snapshot_w{ 0 };
+    int m_depth_guard_snapshot_h{ 0 };
     //
     // OpenGL buffers to store enabled options
     //
