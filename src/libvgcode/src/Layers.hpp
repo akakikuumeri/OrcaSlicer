@@ -31,6 +31,12 @@ public:
         return (layer_id < m_items.size()) ? m_items[layer_id].z : 0.0f;
     }
     std::size_t get_layer_id_at(float z) const;
+
+    // First vertex index belonging to this layer, so callers can seek directly
+    // to it instead of scanning from the start of the vertex array.
+    Interval::value_type get_layer_start_vertex(std::size_t layer_id) const {
+        return (layer_id < m_items.size()) ? m_items[layer_id].range.get_min() : 0;
+    }
     
     const Interval& get_view_range() const { return m_view_range.get(); }
     void set_view_range(const Interval& range) { set_view_range(range[0], range[1]); }

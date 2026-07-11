@@ -84,8 +84,6 @@ struct ExtrusionRenderSettings
     // Changing this rebuilds the GPU chunk list (cheap CPU pass, not every frame).
     int   max_chunk_vertices{ 24 };
     float cap_radius_scale{ 1.0f }; // AABB raymarch padding only; does not change bead width.
-    float width_scale{ 1.0f };
-    float height_scale{ 1.0f };
     EExtrusionCrossSection cross_section{ EExtrusionCrossSection::Squeeze };
     // Rectangle only: 0 = sharp rim, 1 = max 45° rim chamfer (fraction of min half-extent).
     float rect_chamfer{ 0.35f };

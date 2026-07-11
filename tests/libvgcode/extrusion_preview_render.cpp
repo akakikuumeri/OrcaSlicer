@@ -17,10 +17,13 @@ int main(int argc, char* argv[])
 
         std::filesystem::path gcode_in;
         std::filesystem::path gcode_out = "extrusion_preview_gcode.png";
+        bool bench = false;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--gcode" && i + 1 < argc)
+            if (arg == "--bench")
+                bench = true;
+            else if (arg == "--gcode" && i + 1 < argc)
                 gcode_in = argv[++i];
             else if (arg == "--gcode-out" && i + 1 < argc)
                 gcode_out = argv[++i];
@@ -36,6 +39,11 @@ int main(int argc, char* argv[])
                 std::cout << "Usage: extrusion_preview_render [--out-l path] [--out-arc path] [--out-grazing path] [--out-lod path]\n";
                 return 0;
             }
+        }
+
+        if (bench) {
+            extrusion_preview::run_render_benchmark();
+            return 0;
         }
 
         // Real g-code scene: when given, render only it (fast iteration loop).

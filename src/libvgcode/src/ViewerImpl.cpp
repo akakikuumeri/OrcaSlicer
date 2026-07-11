@@ -774,9 +774,8 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_segments_height_width_angle_tex_id = glGetUniformLocation(m_segments_shader_id, "height_width_angle_tex");
     m_uni_segments_colors_tex_id             = glGetUniformLocation(m_segments_shader_id, "color_tex");
     m_uni_segments_segment_index_tex_id      = glGetUniformLocation(m_segments_shader_id, "chunk_index_tex");
+    m_uni_segments_chunk_desc_tex_id         = glGetUniformLocation(m_segments_shader_id, "chunk_desc_tex");
     m_uni_segments_cap_radius_scale_id       = glGetUniformLocation(m_segments_shader_id, "u_cap_radius_scale");
-    m_uni_segments_width_scale_id            = glGetUniformLocation(m_segments_shader_id, "u_width_scale");
-    m_uni_segments_height_scale_id           = glGetUniformLocation(m_segments_shader_id, "u_height_scale");
     m_uni_segments_cross_section_id          = glGetUniformLocation(m_segments_shader_id, "u_cross_section");
     m_uni_segments_rect_chamfer_id           = glGetUniformLocation(m_segments_shader_id, "u_rect_chamfer");
     m_uni_segments_ambient_id                = glGetUniformLocation(m_segments_shader_id, "u_ambient");
@@ -924,6 +923,8 @@ void ViewerImpl::reset()
 
     delete_textures(m_enabled_options_tex_id);
     delete_buffers(m_enabled_options_buf_id);
+    delete_textures(m_chunk_desc_tex_id);
+    delete_buffers(m_chunk_desc_buf_id);
     delete_textures(m_enabled_segments_tex_id);
     delete_buffers(m_enabled_segments_buf_id);
     delete_textures(m_colors_tex_id);
@@ -935,6 +936,7 @@ void ViewerImpl::reset()
     m_positions_cpu.clear();
     m_hwa_cpu.clear();
 #endif // ENABLE_OPENGL_ES
+    m_edge_length_mm.clear();
 }
 
 // On some graphic cards texture buffers using GL_RGB32F format do not work, see:
@@ -1255,6 +1257,15 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
     m_positions_cpu = positions;
     m_hwa_cpu       = heights_widths_angles;
 
+    // Adjacent-vertex spacing is fixed geometry, not something that depends on
+    // the currently visible layer range. Precompute it once here instead of
+    // paying sqrt for every edge in view on every layer-slider move (see
+    // update_enabled_entities).
+    m_edge_length_mm.assign(m_vertices.empty() ? 0 : m_vertices.size() - 1, 0.0f);
+    for (size_t i = 0; i + 1 < m_vertices.size(); ++i) {
+        m_edge_length_mm[i] = position_distance_mm(m_vertices[i], m_vertices[i + 1]);
+    }
+
     if (!positions.empty()) {
 #ifdef ENABLE_OPENGL_ES
         m_texture_data.init(positions.size());
@@ -1294,6 +1305,12 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
         glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_enabled_segments_buf_id));
         glsafe(glGenTextures(1, &m_enabled_segments_tex_id));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_enabled_segments_tex_id));
+
+        // create (but do not fill) chunk descriptor buffer (data is set in update_enabled_entities())
+        glsafe(glGenBuffers(1, &m_chunk_desc_buf_id));
+        glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_chunk_desc_buf_id));
+        glsafe(glGenTextures(1, &m_chunk_desc_tex_id));
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_chunk_desc_tex_id));
 
         // create (but do not fill) enabled options buffer (data is set in update_enabled_entities())
         glsafe(glGenBuffers(1, &m_enabled_options_buf_id));
@@ -1338,16 +1355,185 @@ void ViewerImpl::update_enabled_entities()
             --range[0];
     }
 
-    // ext_bits: bit 0 = the polyline continues before this chunk, bit 1 = after.
-    // The shader unions one neighbor edge per set bit into the chunk SDF (the
-    // AABB stays core-sized): both chunks sharing a junction then render the
-    // IDENTICAL union surface there, so the overlapping end caps cannot
-    // z-fight, and the elbow blends smoothly even across chunk splits.
+    // Per-chunk descriptor, 4 RGBA32F texels consumed by the vertex shader:
+    //   t0 = AABB min xyz, chunk-wide pruning radius
+    //   t1 = AABB max xyz, min half-extent (eps/LOD scale)
+    //   t2 = span-clip plane before (normal xyz, plane d)
+    //   t3 = span-clip plane after
+    // Precomputed here instead of re-derived by every one of the proxy cube's
+    // 36 vertex-shader invocations per frame (which cost ~100 texel fetches
+    // each) — same math the vertex shader used to run per-corner, just run
+    // once per chunk instead. AABB is core-edges-only plus small collar/cap
+    // margin extensions (NOT full core+ext span — that was tried and made
+    // boxes so much bigger that overdraw cost more than the fetch savings
+    // recouped). This intentionally does NOT make backward marching in the
+    // fragment shader unreachable (see Shaders.hpp) — it's a straight
+    // CPU-vs-VS relocation of the same box, not a box-sizing change.
+    struct ChunkDesc { std::array<Vec4, 4> t; };
+    std::vector<ChunkDesc> chunk_descs;
+
+    const float pad_unit = std::max(m_settings.extrusion_render.cap_radius_scale, 0.25f) * 0.12f + 0.02f;
+    constexpr float JUNCTION_EPS2 = EXTRUSION_JUNCTION_EPSILON_MM * EXTRUSION_JUNCTION_EPSILON_MM;
+
+    auto pos3 = [&](uint32_t i) -> Vec3 {
+        const Vec4& p = m_positions_cpu[i];
+        return { p[0], p[1], p[2] };
+    };
+    auto dist2 = [](const Vec3& a, const Vec3& b) {
+        const Vec3 d = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+        return d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    };
+
+    auto compute_desc = [&](uint32_t start, uint32_t count, uint32_t ext_before, uint32_t ext_after) -> ChunkDesc {
+        const uint32_t v_start = start - ext_before;
+        const uint32_t v_count = count + ext_before + ext_after;
+
+        // Chunk-wide conservative pruning radius over core + ext vertices
+        // (incl. the hanging-circle drop) — same formula the VS used.
+        float chunk_re = 0.0f;
+        for (uint32_t j = 0; j < v_count; ++j) {
+            const Vec4& hwa = m_hwa_cpu[v_start + j];
+            const float hwj = std::max(0.5f * hwa[1], 1e-6f);
+            const float hhj = std::max(0.5f * hwa[0], 1e-6f);
+            const float R = std::max(hwj, hhj);
+            const bool hang = (static_cast<int>(std::floor(hwa[3] + 0.001f)) & 4) != 0;
+            chunk_re = std::max(chunk_re, hang ? (2.0f * R - hhj) : R);
+        }
+
+        // AABB over the CORE edges only (kept deliberately tight — empty
+        // pixels dominate cost when zoomed out; the collar/end extensions
+        // below add the junction margins). Rays that enter a core box inside
+        // an ext bead are handled by the junction fixup instances, not here.
+        Vec3 bmin = { 1e20f, 1e20f, 1e20f };
+        Vec3 bmax = { -1e20f, -1e20f, -1e20f };
+        float min_half = 1e20f;
+        for (uint32_t e = 0; e + 1 < count; ++e) {
+            const uint32_t ia = start + e;
+            const uint32_t ib = ia + 1;
+            const Vec4& pa = m_positions_cpu[ia];
+            const Vec4& pb = m_positions_cpu[ib];
+            const Vec4& ha = m_hwa_cpu[ia];
+            const Vec4& hb = m_hwa_cpu[ib];
+            const float half_h = std::max(0.5f * std::max(ha[0], hb[0]), 1e-4f);
+            const float half_w = std::max(0.5f * std::max(ha[1], hb[1]), 1e-4f);
+            const int cap = static_cast<int>(std::floor(ha[3] + 0.001f)) | static_cast<int>(std::floor(hb[3] + 0.001f));
+            const bool hanging = (cap & 4) != 0;
+            const float hang_r = std::max(half_w, half_h);
+            const float half_z = hanging ? std::max(half_h, 2.0f * hang_r - half_h) : half_h;
+            const float pad = std::max(half_w, half_z) * pad_unit + 0.02f;
+            for (int k = 0; k < 3; ++k) {
+                const float ext_k = (k == 2) ? half_z : half_w;
+                bmin[k] = std::min(bmin[k], std::min(pa[k], pb[k]) - ext_k - pad);
+                bmax[k] = std::max(bmax[k], std::max(pa[k], pb[k]) + ext_k + pad);
+            }
+            min_half = std::min(min_half, std::min(half_w, half_h));
+        }
+
+        auto extend_box = [&](const Vec3& q) {
+            for (int k = 0; k < 3; ++k) {
+                bmin[k] = std::min(bmin[k], q[k] - (chunk_re + 0.05f));
+                bmax[k] = std::max(bmax[k], q[k] + (chunk_re + 0.05f));
+            }
+        };
+        auto norm3 = [](const Vec3& v) -> Vec3 {
+            const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            return len > 0.0f ? Vec3{ v[0] / len, v[1] / len, v[2] / len } : Vec3{ 0.0f, 0.0f, 0.0f };
+        };
+
+        // Span-clip planes through the shared boundary vertices, plus the
+        // true-line-end margin extensions — ported verbatim from the vertex
+        // shader so both chunks at a junction still derive the plane from the
+        // same three global vertices (bit-exact seam).
+        Vec4 clip_before = { 0.0f, 0.0f, 0.0f, 0.0f };
+        Vec4 clip_after  = { 0.0f, 0.0f, 0.0f, 0.0f };
+        {
+            const Vec3 pb = pos3(start + count - 1);
+            Vec3 pp = pb;
+            for (uint32_t j = 1; j <= 6 && j <= count - 1; ++j) {
+                pp = pos3(start + count - 1 - j);
+                if (dist2(pp, pb) >= JUNCTION_EPS2) break;
+            }
+            Vec3 pn = pb;
+            for (uint32_t j = 1; j <= ext_after; ++j) {
+                pn = pos3(start + count - 1 + j);
+                if (dist2(pn, pb) >= JUNCTION_EPS2) break;
+            }
+            const Vec3 din  = { pb[0] - pp[0], pb[1] - pp[1], pb[2] - pp[2] };
+            const Vec3 dout = { pn[0] - pb[0], pn[1] - pb[1], pn[2] - pb[2] };
+            const float din2  = din[0] * din[0] + din[1] * din[1] + din[2] * din[2];
+            const float dout2 = dout[0] * dout[0] + dout[1] * dout[1] + dout[2] * dout[2];
+            if (ext_after == 0 && din2 >= JUNCTION_EPS2) {
+                const Vec3 nd = norm3(din);
+                extend_box({ pb[0] + nd[0] * (1.5f * chunk_re + 0.05f),
+                             pb[1] + nd[1] * (1.5f * chunk_re + 0.05f),
+                             pb[2] + nd[2] * (1.5f * chunk_re + 0.05f) });
+            }
+            if (din2 >= JUNCTION_EPS2 && dout2 >= JUNCTION_EPS2) {
+                const Vec3 ni = norm3(din);
+                const Vec3 no = norm3(dout);
+                const Vec3 s = { ni[0] + no[0], ni[1] + no[1], ni[2] + no[2] };
+                const float s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+                const Vec3 n = (s2 > 1e-6f) ? norm3(s) : ni;
+                clip_after = { n[0], n[1], n[2], n[0] * pb[0] + n[1] * pb[1] + n[2] * pb[2] };
+                extend_box({ pb[0] + no[0] * (1.5f * chunk_re + 0.05f),
+                             pb[1] + no[1] * (1.5f * chunk_re + 0.05f),
+                             pb[2] + no[2] * (1.5f * chunk_re + 0.05f) });
+            }
+        }
+        {
+            const Vec3 pb = pos3(start);
+            Vec3 pn = pb;
+            for (uint32_t j = 1; j <= 6 && j <= count - 1; ++j) {
+                pn = pos3(start + j);
+                if (dist2(pn, pb) >= JUNCTION_EPS2) break;
+            }
+            Vec3 pp = pb;
+            for (uint32_t j = 1; j <= ext_before; ++j) {
+                pp = pos3(start - j);
+                if (dist2(pp, pb) >= JUNCTION_EPS2) break;
+            }
+            const Vec3 din  = { pb[0] - pp[0], pb[1] - pp[1], pb[2] - pp[2] };
+            const Vec3 dout = { pn[0] - pb[0], pn[1] - pb[1], pn[2] - pb[2] };
+            const float din2  = din[0] * din[0] + din[1] * din[1] + din[2] * din[2];
+            const float dout2 = dout[0] * dout[0] + dout[1] * dout[1] + dout[2] * dout[2];
+            if (ext_before == 0 && dout2 >= JUNCTION_EPS2) {
+                const Vec3 nd = norm3(dout);
+                extend_box({ pb[0] - nd[0] * (1.5f * chunk_re + 0.05f),
+                             pb[1] - nd[1] * (1.5f * chunk_re + 0.05f),
+                             pb[2] - nd[2] * (1.5f * chunk_re + 0.05f) });
+            }
+            if (din2 >= JUNCTION_EPS2 && dout2 >= JUNCTION_EPS2) {
+                const Vec3 ni = norm3(din);
+                const Vec3 no = norm3(dout);
+                const Vec3 s = { ni[0] + no[0], ni[1] + no[1], ni[2] + no[2] };
+                const float s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+                const Vec3 n = (s2 > 1e-6f) ? norm3(s) : ni;
+                clip_before = { n[0], n[1], n[2], n[0] * pb[0] + n[1] * pb[1] + n[2] * pb[2] };
+                extend_box({ pb[0] - ni[0] * (1.5f * chunk_re + 0.05f),
+                             pb[1] - ni[1] * (1.5f * chunk_re + 0.05f),
+                             pb[2] - ni[2] * (1.5f * chunk_re + 0.05f) });
+            }
+        }
+
+        ChunkDesc d;
+        d.t[0] = { bmin[0], bmin[1], bmin[2], chunk_re };
+        d.t[1] = { bmax[0], bmax[1], bmax[2], std::max(min_half, 1e-4f) };
+        d.t[2] = clip_before;
+        d.t[3] = clip_after;
+        return d;
+    };
+
+    // ext_bits: 3-bit neighbor extension counts per side. The shader unions
+    // those neighbor vertices into the chunk SDF: both chunks sharing a
+    // junction then render the IDENTICAL union surface there, so the
+    // overlapping end caps cannot z-fight, and the elbow blends smoothly even
+    // across chunk splits.
     auto emit_chunk = [&](uint32_t start, uint32_t count, uint32_t ext_bits, uint32_t color_vertex) {
         if (count < 2 || start + count > m_positions_cpu.size())
             return;
         const uint32_t flags = color_vertex << 1u;
         enabled_chunks.push_back({ start, count, ext_bits, flags });
+        chunk_descs.push_back(compute_desc(start, count, ext_bits & 7u, (ext_bits >> 3u) & 7u));
     };
 
     // Collect drawable edge starts using the same rules as the legacy per-segment path.
@@ -1413,7 +1599,7 @@ void ViewerImpl::update_enabled_entities()
                 return 1u;
             for (uint32_t v = last_v; v < next_edge; ++v) {
                 if (m_vertices[v + 1].type != m_vertices[chunk_start].type ||
-                    position_distance_mm(m_vertices[v], m_vertices[v + 1]) >= EXTRUSION_JUNCTION_EPSILON_MM)
+                    m_edge_length_mm[v] >= EXTRUSION_JUNCTION_EPSILON_MM)
                     return 1u;
             }
         }
@@ -1470,8 +1656,7 @@ void ViewerImpl::update_enabled_entities()
         // terminal cap distorts the surface inside the collar.
         const PathVertex& sv = m_vertices[start];
         const uint32_t last_v = start + count - 1;
-        const float reach_mm = 2.0f * std::max(m_hwa_cpu[start][0] * m_settings.extrusion_render.height_scale,
-                                               m_hwa_cpu[start][1] * m_settings.extrusion_render.width_scale);
+        const float reach_mm = 2.0f * std::max(m_hwa_cpu[start][0], m_hwa_cpu[start][1]);
         auto ext_count = [&](uint32_t boundary_v, bool backward) -> uint32_t {
             uint32_t ext = 0;
             float covered = 0.0f;
@@ -1482,7 +1667,7 @@ void ViewerImpl::update_enabled_entities()
                 const uint32_t next = backward ? j - 1 : j + 1;
                 if (m_vertices[next].type != sv.type)
                     break;
-                const float len = position_distance_mm(m_vertices[j], m_vertices[next]);
+                const float len = backward ? m_edge_length_mm[next] : m_edge_length_mm[j];
                 if (len >= EXTRUSION_JUNCTION_EPSILON_MM) {
                     if (!m_valid_lines_bitset[backward ? next : j])
                         break;
@@ -1535,6 +1720,14 @@ void ViewerImpl::update_enabled_entities()
     glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_enabled_options_buf_id));
     if (!enabled_options.empty())
         glsafe(glBufferData(GL_TEXTURE_BUFFER, enabled_options.size() * sizeof(uint32_t), enabled_options.data(), GL_STATIC_DRAW));
+    else
+        glsafe(glBufferData(GL_TEXTURE_BUFFER, 0, nullptr, GL_STATIC_DRAW));
+
+    m_chunk_desc_tex_size = chunk_descs.size() * sizeof(ChunkDesc);
+    assert(m_chunk_desc_buf_id > 0);
+    glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_chunk_desc_buf_id));
+    if (!chunk_descs.empty())
+        glsafe(glBufferData(GL_TEXTURE_BUFFER, chunk_descs.size() * sizeof(ChunkDesc), chunk_descs.data(), GL_STATIC_DRAW));
     else
         glsafe(glBufferData(GL_TEXTURE_BUFFER, 0, nullptr, GL_STATIC_DRAW));
 
@@ -1779,13 +1972,12 @@ void ViewerImpl::toggle_extrusion_role_visibility(EGCodeExtrusionRole role)
 void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& settings)
 {
     const int old_max_chunk = m_settings.extrusion_render.max_chunk_vertices;
+    const float old_cap_radius_scale = m_settings.extrusion_render.cap_radius_scale;
     m_settings.extrusion_render = settings;
     m_settings.extrusion_render.raymarch_steps = std::clamp(m_settings.extrusion_render.raymarch_steps, 6, 32);
     m_settings.extrusion_render.max_chunk_vertices = std::clamp(m_settings.extrusion_render.max_chunk_vertices, 2,
         static_cast<int>(MAX_CHUNK_VERTICES_HARD));
     m_settings.extrusion_render.cap_radius_scale = std::clamp(m_settings.extrusion_render.cap_radius_scale, 0.25f, 4.0f);
-    m_settings.extrusion_render.width_scale  = 1.0f;
-    m_settings.extrusion_render.height_scale = 1.0f;
     m_settings.extrusion_render.rect_chamfer = std::clamp(m_settings.extrusion_render.rect_chamfer, 0.0f, 1.0f);
     m_settings.extrusion_render.ambient   = std::clamp(m_settings.extrusion_render.ambient,   0.0f, 1.0f);
     m_settings.extrusion_render.diffuse   = std::clamp(m_settings.extrusion_render.diffuse,   0.0f, 2.0f);
@@ -1795,8 +1987,10 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     m_settings.extrusion_render.rim       = std::clamp(m_settings.extrusion_render.rim,       0.0f, 1.0f);
     m_settings.extrusion_render.lod_min_bead_px = std::clamp(m_settings.extrusion_render.lod_min_bead_px, 0.0f, 300.0f);
     m_settings.extrusion_render.ssao_intensity = std::clamp(m_settings.extrusion_render.ssao_intensity, 0.0f, 1.0f);
-    // Chunk list is rebuilt from CPU caches; not every frame, only when this changes.
-    if (old_max_chunk != m_settings.extrusion_render.max_chunk_vertices) {
+    // Chunk list is rebuilt from CPU caches; not every frame, only when these
+    // change (cap_radius_scale feeds the precomputed descriptor AABB padding).
+    if (old_max_chunk != m_settings.extrusion_render.max_chunk_vertices ||
+        old_cap_radius_scale != m_settings.extrusion_render.cap_radius_scale) {
         m_settings.update_enabled_entities = true;
         // Apply immediately so the slider is noticeable without waiting for the next render flag flush.
         update_enabled_entities();
@@ -2069,6 +2263,7 @@ size_t ViewerImpl::get_used_gpu_memory() const
     ret += m_colors_tex_size;
     ret += m_enabled_segments_tex_size;
     ret += m_enabled_options_tex_size;
+    ret += m_chunk_desc_tex_size;
 #endif // ENABLE_OPENGL_ES
     return ret;
 }
@@ -2094,7 +2289,11 @@ void ViewerImpl::update_view_full_range()
     const bool travels_visible = m_settings.options_visibility[size_t(EOptionType::Travels)];
     const bool wipes_visible   = m_settings.options_visibility[size_t(EOptionType::Wipes)];
 
-    auto first_it = m_vertices.begin();
+    // Seek directly to the layer's first vertex (cached by Layers at load time)
+    // instead of scanning from vertex 0 on every slider move — on a large print
+    // that scan dominated the cost of dragging the layer-visibility slider.
+    const size_t seek_idx = std::min(static_cast<size_t>(m_layers.get_layer_start_vertex(layers_range[0])), m_vertices.size());
+    auto first_it = m_vertices.begin() + seek_idx;
     while (first_it != m_vertices.end() &&
            (first_it->layer_id < layers_range[0] || !is_visible(*first_it, m_settings))) {
         ++first_it;
@@ -2300,6 +2499,8 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glUniform1i(m_uni_segments_height_width_angle_tex_id, 1));
     glsafe(glUniform1i(m_uni_segments_colors_tex_id, 2));
     glsafe(glUniform1i(m_uni_segments_segment_index_tex_id, 3));
+    if (m_uni_segments_chunk_desc_tex_id != -1)
+        glsafe(glUniform1i(m_uni_segments_chunk_desc_tex_id, 4));
     glsafe(glUniformMatrix4fv(m_uni_segments_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
     glsafe(glUniformMatrix4fv(m_uni_segments_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
     glsafe(glUniform3fv(m_uni_segments_camera_position_id, 1, camera_position.data()));
@@ -2308,8 +2509,6 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     // binary-searches the hit (5 iters) so mid slider values stay clean at grazing angles.
     const int ray_steps = std::clamp(er.raymarch_steps, 8, 40);
     glsafe(glUniform1f(m_uni_segments_cap_radius_scale_id, er.cap_radius_scale));
-    glsafe(glUniform1f(m_uni_segments_width_scale_id, er.width_scale));
-    glsafe(glUniform1f(m_uni_segments_height_scale_id, er.height_scale));
     glsafe(glUniform1i(m_uni_segments_cross_section_id, static_cast<int>(er.cross_section)));
     if (m_uni_segments_rect_chamfer_id != -1)
         glsafe(glUniform1f(m_uni_segments_rect_chamfer_id, er.rect_chamfer));
@@ -2359,7 +2558,7 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         m_segment_template.render(count);
     }
 #else
-    std::array<int, 4> curr_bound_texture = { 0, 0, 0, 0 };
+    std::array<int, 5> curr_bound_texture = { 0, 0, 0, 0, 0 };
     for (int i = 0; i < static_cast<int>(curr_bound_texture.size()); ++i) {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glGetIntegerv(GL_TEXTURE_BINDING_BUFFER, &curr_bound_texture[i]));
@@ -2377,6 +2576,9 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glActiveTexture(GL_TEXTURE3));
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_enabled_segments_tex_id));
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, m_enabled_segments_buf_id));
+    glsafe(glActiveTexture(GL_TEXTURE4));
+    glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_chunk_desc_tex_id));
+    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, m_chunk_desc_buf_id));
 
     m_segment_template.render(m_enabled_segments_count);
 #endif // ENABLE_OPENGL_ES

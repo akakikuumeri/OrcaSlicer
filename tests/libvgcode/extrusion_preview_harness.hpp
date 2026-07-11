@@ -12,6 +12,8 @@
 
 #include <csetjmp>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -352,8 +354,6 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     libvgcode::ExtrusionRenderSettings er;
     er.raymarch_steps     = opts.raymarch_steps;
     er.max_chunk_vertices = opts.max_chunk_vertices;
-    er.height_scale    = 1.f;
-    er.width_scale     = 1.f;
     er.cross_section   = opts.cross_section;
     er.shininess       = 48.f;
     er.ambient         = 0.22f;
@@ -1108,6 +1108,158 @@ inline void render_field_lod_report(const std::filesystem::path& out_full,
     std::printf("LOD report: coverage %.4f -> %.4f (ratio %.3f), lit luminance %.1f -> %.1f (ratio %.3f)\n",
                 full_cov, lod_cov, full_cov > 0.0 ? lod_cov / full_cov : 0.0,
                 full_lum, lod_lum, full_lum > 0.0 ? lod_lum / full_lum : 0.0);
+}
+
+// Solid rectilinear block: serpentine infill per layer with g-code style
+// boundary duplicates, alternating direction per layer. Dense enough that a
+// close-up camera has many beads stacked behind every pixel — the worst-case
+// overdraw scene for the raymarch fragment shader.
+inline libvgcode::GCodeInputData make_dense_block_path(int layers = 40,
+                                                       float size_mm = 40.f,
+                                                       float spacing = 0.45f,
+                                                       float layer_h = 0.2f)
+{
+    libvgcode::GCodeInputData data;
+    const int lines = static_cast<int>(size_mm / spacing);
+    data.vertices.reserve(static_cast<size_t>(layers) * lines * 3);
+    for (int l = 0; l < layers; ++l) {
+        const float z = layer_h * static_cast<float>(l + 1);
+        const bool along_x = (l % 2 == 0);
+        for (int i = 0; i < lines; ++i) {
+            const float c = -0.5f * size_mm + spacing * static_cast<float>(i);
+            const bool fwd = (i % 2 == 0);
+            const float a = fwd ? -0.5f * size_mm : 0.5f * size_mm;
+            const float b = -a;
+            libvgcode::Vec3 p0 = along_x ? libvgcode::Vec3{ a, c, z } : libvgcode::Vec3{ c, a, z };
+            libvgcode::Vec3 p1 = along_x ? libvgcode::Vec3{ b, c, z } : libvgcode::Vec3{ c, b, z };
+            // Boundary duplicate before each line, as GCodeProcessor emits.
+            data.vertices.push_back(extrude_vertex(p0, layer_h, spacing));
+            data.vertices.push_back(extrude_vertex(p0, layer_h, spacing));
+            data.vertices.push_back(extrude_vertex(p1, layer_h, spacing));
+        }
+    }
+    return data;
+}
+
+// Median GPU frame time for a scene/camera, app-default settings. Renders
+// warmup + timed frames with glFinish around each so the reading is the real
+// per-frame GPU+driver cost, not queue depth.
+inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
+                                 libvgcode::Vec3 eye,
+                                 libvgcode::Vec3 center,
+                                 const RenderOptions& opts,
+                                 const std::filesystem::path& out_png = {})
+{
+    const int width  = opts.width;
+    const int height = opts.height;
+
+    GlContext ctx(width, height);
+    compile_libvgcode_shaders();
+
+    libvgcode::Viewer viewer;
+    const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    viewer.init(version ? version : "3.2");
+
+    libvgcode::ExtrusionRenderSettings er;
+    er.raymarch_steps     = opts.raymarch_steps;
+    er.max_chunk_vertices = opts.max_chunk_vertices;
+    er.cross_section      = opts.cross_section;
+    er.lod_min_bead_px    = opts.lod_min_bead_px;
+    viewer.set_extrusion_render_settings(er);
+    float px_per_mm = opts.px_per_mm;
+    if (px_per_mm <= 0.f && opts.ortho)
+        px_per_mm = static_cast<float>(height) / (2.f * opts.ortho_half_h);
+    viewer.set_screen_px_per_mm(px_per_mm);
+
+    libvgcode::GCodeInputData data = path_data;
+    viewer.load(std::move(data));
+
+    GLuint fbo = 0, color_tex = 0, depth_rb = 0;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGenTextures(1, &color_tex);
+    glBindTexture(GL_TEXTURE_2D, color_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
+    glGenRenderbuffers(1, &depth_rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, depth_rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_rb);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        throw std::runtime_error("FBO incomplete");
+
+    glViewport(0, 0, width, height);
+    glEnable(GL_DEPTH_TEST);
+    glClearColor(0.18f, 0.18f, 0.20f, 1.f);
+
+    const libvgcode::Mat4x4 view = look_at(eye, center, { 0.f, 0.f, 1.f });
+    const libvgcode::Vec3 ext = bbox_extent(viewer.get_extrusion_bounding_box());
+    const float span = std::max({ ext[0], ext[1], ext[2], 1.f });
+    const float aspect = static_cast<float>(width) / height;
+    const libvgcode::Mat4x4 proj = opts.ortho
+        ? orthographic(opts.ortho_half_h * aspect, opts.ortho_half_h, 0.05f, span * 20.f)
+        : perspective(libvgcode::PI * 0.12f, aspect, 0.05f, span * 20.f);
+
+    const int warmup = 3;
+    const int timed  = 15;
+    std::vector<double> ms;
+    ms.reserve(timed);
+    for (int f = 0; f < warmup + timed; ++f) {
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const auto t0 = std::chrono::steady_clock::now();
+        viewer.render(view, proj);
+        glFinish();
+        const auto t1 = std::chrono::steady_clock::now();
+        if (f >= warmup)
+            ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+    std::sort(ms.begin(), ms.end());
+    const double median = ms[ms.size() / 2];
+
+    if (!out_png.empty()) {
+        std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        write_png_rgba(out_png, width, height, pixels);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteRenderbuffers(1, &depth_rb);
+    glDeleteTextures(1, &color_tex);
+    glDeleteFramebuffers(1, &fbo);
+    viewer.shutdown();
+    return median;
+}
+
+// Benchmark the two views the app is slow in: zoomed close onto the block's
+// top surface (deep overdraw behind every pixel) and the whole bed in frame.
+inline void run_render_benchmark()
+{
+    const libvgcode::GCodeInputData path = make_dense_block_path();
+    const float top_z = 0.2f * 40.f;
+
+    RenderOptions opts;
+    opts.width          = 1280;
+    opts.height         = 960;
+    opts.raymarch_steps = 16;   // app default
+    opts.ortho          = true; // app preview default
+    opts.cross_section  = libvgcode::EExtrusionCrossSection::Squeeze;
+
+    // Close-up: ~8 mm of the top surface fills the frame, viewed from ~35°
+    // above — every pixel has dozens of buried layers behind it.
+    const libvgcode::Vec3 close_center = { 0.f, 0.f, top_z };
+    const libvgcode::Vec3 close_eye    = { 0.f, -30.f, top_z + 21.f };
+    opts.ortho_half_h = 4.f;
+    const double close_ms = benchmark_scene_ms(path, close_eye, close_center, opts, "extrusion_preview_bench_close.png");
+
+    // Bed view: whole block small in frame.
+    const libvgcode::Vec3 bed_center = { 0.f, 0.f, 0.5f * top_z };
+    const libvgcode::Vec3 bed_eye    = { 60.f, -60.f, 60.f };
+    opts.ortho_half_h = 60.f;
+    const double bed_ms = benchmark_scene_ms(path, bed_eye, bed_center, opts, "extrusion_preview_bench_bed.png");
+
+    std::printf("benchmark: close-up %.2f ms/frame (%.1f fps), bed view %.2f ms/frame (%.1f fps)\n",
+                close_ms, close_ms > 0.0 ? 1000.0 / close_ms : 0.0,
+                bed_ms, bed_ms > 0.0 ? 1000.0 / bed_ms : 0.0);
 }
 
 } // namespace extrusion_preview

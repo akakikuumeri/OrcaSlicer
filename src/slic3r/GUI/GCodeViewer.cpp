@@ -2307,13 +2307,6 @@ void GCodeViewer::render_toolpaths()
     m_viewer.set_cog_marker_scale_factor(m_cog_marker_fixed_screen_size ? 10.0f * m_cog_marker_size * camera.get_inv_zoom() : m_cog_marker_size);
     m_viewer.set_tool_marker_scale_factor(m_tool_marker_fixed_screen_size ? 10.0f * m_tool_marker_size * camera.get_inv_zoom() : m_tool_marker_size);
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
-    // Ortho: near_width is world-mm across the viewport; perspective uses near plane width.
-    const auto& vp = camera.get_viewport();
-    const double near_w = camera.get_near_width();
-    const float px_per_mm = (near_w > 1e-9 && vp[2] > 0)
-        ? static_cast<float>(static_cast<double>(vp[2]) / near_w)
-        : 0.0f;
-    m_viewer.set_screen_px_per_mm(px_per_mm);
     m_viewer.render(converted_view_matrix, converted_projetion_matrix);
 
 #if ENABLE_NEW_GCODE_VIEWER_DEBUG
@@ -3564,42 +3557,12 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             er.rect_chamfer = rect_chamfer;
         }
 
-        // Bead scale is fixed at 1.0 (true G-code width/height).
-        er.width_scale  = 1.0f;
-        er.height_scale = 1.0f;
-
         float marker_size = rm.size_factor;
         if (imgui.slider_float(into_u8(_u8L("Option marker size")).c_str(), &marker_size, 0.25f, 8.0f, "%.2f")) {
             snap_scale_to_one(marker_size);
             retract_changed = true;
         }
         rm.size_factor = marker_size;
-
-        int raymarch_steps = er.raymarch_steps;
-        if (ImGui::SliderInt(into_u8(_u8L("Raymarch steps")).c_str(), &raymarch_steps, 6, 32))
-            changed = true;
-        er.raymarch_steps = raymarch_steps;
-
-        int max_chunk_vertices = er.max_chunk_vertices;
-        if (ImGui::SliderInt(into_u8(_u8L("Max chunk vertices")).c_str(), &max_chunk_vertices, 2, 24))
-            changed = true;
-        er.max_chunk_vertices = max_chunk_vertices;
-
-        float lod_min_bead_px = er.lod_min_bead_px;
-        if (imgui.slider_float(into_u8(_u8L("LOD min bead (px)")).c_str(), &lod_min_bead_px, 0.0f, 300.0f, "%.0f"))
-            changed = true;
-        er.lod_min_bead_px = lod_min_bead_px;
-        // Hint: current estimated bead width in pixels (from camera scale).
-        {
-            const Camera& camera = wxGetApp().plater()->get_camera();
-            const auto& vp = camera.get_viewport();
-            const double near_w = camera.get_near_width();
-            const float px_per_mm = (near_w > 1e-9 && vp[2] > 0)
-                ? static_cast<float>(static_cast<double>(vp[2]) / near_w) : 0.0f;
-            // Typical 0.42 mm line → half-width 0.21 mm.
-            const float est_bead_px = 0.42f * px_per_mm;
-            ImGui::TextDisabled("%s: ~%.0f px", into_u8(_u8L("Est. bead")).c_str(), est_bead_px);
-        }
 
         bool ssao_enabled = er.ssao_enabled;
         if (imgui.checkbox(_u8L("SSAO (ambient occlusion)"), ssao_enabled))

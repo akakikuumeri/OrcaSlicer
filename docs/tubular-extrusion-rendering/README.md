@@ -26,7 +26,7 @@ Slice / G-code data
 LibVGCodeWrapper.cpp          PathVertex[] (positions, width, height)
         │
         ▼
-    ViewerImpl.cpp                GPU texture buffers + instanced draw
+    ViewerImpl.cpp                Static chunk descriptors + instanced draw
         │
         ├── SegmentTemplate.cpp   Unit-cube AABB proxy per polyline chunk
         └── Shaders.hpp / ShadersES.hpp   SDF raymarch + Phong shading
@@ -44,14 +44,13 @@ Exposed under **Preview → legend → Toolpath appearance**:
 |--------|---------|
 | Line cross section | Oval / Squeeze / Rectangle |
 | Chamfer size | Rectangle only |
-| Width / height scale | Bead scale (snaps near 1.0) |
-| Raymarch steps | Quality / cost |
-| Max chunk vertices | 2–24; rebuilds GPU chunk list when changed |
-| LOD min bead (px) | Below this estimated bead width, use cheap single-capsule SDF (0 = off) |
+| Option marker size | Size of retract, seam, and related markers |
 | SSAO | Optional contact AO post-pass |
 | Shading | Ambient, diffuse, specular, shininess, backlight, rim, optional window reflection |
 
-Main highlight, rim, and backlight use subtle warm / cool tints so the three lights read as distinct. Window reflection is the Realistic View porthole highlight, off by default.
+Raymarch quality and chunk topology are internal implementation details. The renderer uses one exact geometry path rather than exposing tuning controls that did not materially change frame time.
+
+Main highlight, rim, and backlight use subtle warm / cool tints so the three lights read as distinct. Window reflection is the Realistic View porthole highlight.
 
 ## Build & verify
 
@@ -65,7 +64,7 @@ cmake --build build --config Release --target extrusion_preview_render
 1. Slice any model
 2. Open **Preview** tab
 3. Confirm extrusion lines look tubular with rounded ends/corners
-4. Exercise cross-section / scale / shading controls in the legend
+4. Exercise cross-section and shading controls in the legend
 
 ## Future work
 

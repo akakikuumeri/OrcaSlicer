@@ -287,6 +287,12 @@ private:
     std::vector<std::array<float, 4>> m_positions_cpu;
     std::vector<std::array<float, 4>> m_hwa_cpu;
 
+    // Adjacent-vertex distance, precomputed once at load() so that rebuilding
+    // the enabled-chunk list on a layer-slider move (update_enabled_entities)
+    // does not repeat sqrt for every edge in the newly visible range.
+    // m_edge_length_mm[i] = distance from vertex i to vertex i+1.
+    std::vector<float> m_edge_length_mm;
+
     // Cache for the colors to reduce the need to recalculate colors of all the vertices.
     std::vector<float> m_vertices_colors;
 
@@ -336,9 +342,8 @@ private:
     int m_uni_segments_height_width_angle_tex_id{ -1 };
     int m_uni_segments_colors_tex_id{ -1 };
     int m_uni_segments_segment_index_tex_id{ -1 };
+    int m_uni_segments_chunk_desc_tex_id{ -1 };
     int m_uni_segments_cap_radius_scale_id{ -1 };
-    int m_uni_segments_width_scale_id{ -1 };
-    int m_uni_segments_height_scale_id{ -1 };
     int m_uni_segments_cross_section_id{ -1 };
     int m_uni_segments_rect_chamfer_id{ -1 };
     int m_uni_segments_ambient_id{ -1 };
@@ -480,6 +485,14 @@ private:
     unsigned int m_enabled_segments_tex_id{ 0 };
     size_t m_enabled_segments_count{ 0 };
     //
+    // OpenGL buffers to store per-chunk descriptors (AABB, pruning radius,
+    // span-clip planes) precomputed on the CPU in update_enabled_entities —
+    // 4 RGBA32F texels per enabled chunk, indexed by gl_InstanceID. Replaces
+    // the per-vertex recomputation loops the vertex shader used to run.
+    //
+    unsigned int m_chunk_desc_buf_id{ 0 };
+    unsigned int m_chunk_desc_tex_id{ 0 };
+    //
     // OpenGL buffers to store enabled options
     //
     unsigned int m_enabled_options_buf_id{ 0 };
@@ -493,6 +506,7 @@ private:
     size_t m_colors_tex_size{ 0 };
     size_t m_enabled_segments_tex_size{ 0 };
     size_t m_enabled_options_tex_size{ 0 };
+    size_t m_chunk_desc_tex_size{ 0 };
 #endif // ENABLE_OPENGL_ES
 
     void update_view_full_range();
