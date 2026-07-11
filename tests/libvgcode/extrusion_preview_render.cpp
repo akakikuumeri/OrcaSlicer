@@ -18,11 +18,14 @@ int main(int argc, char* argv[])
         std::filesystem::path gcode_in;
         std::filesystem::path gcode_out = "extrusion_preview_gcode.png";
         bool bench = false;
+        bool profile_extreme = false;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--bench")
                 bench = true;
+            else if (arg == "--profile-extreme")
+                profile_extreme = true;
             else if (arg == "--gcode" && i + 1 < argc)
                 gcode_in = argv[++i];
             else if (arg == "--gcode-out" && i + 1 < argc)
@@ -43,6 +46,10 @@ int main(int argc, char* argv[])
 
         if (bench) {
             extrusion_preview::run_render_benchmark();
+            return 0;
+        }
+        if (profile_extreme) {
+            extrusion_preview::run_profile_extreme();
             return 0;
         }
 

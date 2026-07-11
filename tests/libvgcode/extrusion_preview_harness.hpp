@@ -1117,11 +1117,12 @@ inline void render_field_lod_report(const std::filesystem::path& out_full,
 inline libvgcode::GCodeInputData make_dense_block_path(int layers = 40,
                                                        float size_mm = 40.f,
                                                        float spacing = 0.45f,
-                                                       float layer_h = 0.2f)
+                                                       float layer_h = 0.2f,
+                                                       int segments_per_line = 1)
 {
     libvgcode::GCodeInputData data;
     const int lines = static_cast<int>(size_mm / spacing);
-    data.vertices.reserve(static_cast<size_t>(layers) * lines * 3);
+    data.vertices.reserve(static_cast<size_t>(layers) * lines * (segments_per_line + 2));
     for (int l = 0; l < layers; ++l) {
         const float z = layer_h * static_cast<float>(l + 1);
         const bool along_x = (l % 2 == 0);
@@ -1131,11 +1132,18 @@ inline libvgcode::GCodeInputData make_dense_block_path(int layers = 40,
             const float a = fwd ? -0.5f * size_mm : 0.5f * size_mm;
             const float b = -a;
             libvgcode::Vec3 p0 = along_x ? libvgcode::Vec3{ a, c, z } : libvgcode::Vec3{ c, a, z };
-            libvgcode::Vec3 p1 = along_x ? libvgcode::Vec3{ b, c, z } : libvgcode::Vec3{ c, b, z };
             // Boundary duplicate before each line, as GCodeProcessor emits.
             data.vertices.push_back(extrude_vertex(p0, layer_h, spacing));
             data.vertices.push_back(extrude_vertex(p0, layer_h, spacing));
-            data.vertices.push_back(extrude_vertex(p1, layer_h, spacing));
+            // Subdivide the straight line into many nearly-collinear G1 moves,
+            // as a real slicer's infill/Arachne output does — a single visual
+            // "line" is usually dozens of short segments, not one long edge.
+            for (int s = 1; s <= segments_per_line; ++s) {
+                const float t = static_cast<float>(s) / static_cast<float>(segments_per_line);
+                const float x = along_x ? (a + (b - a) * t) : c;
+                const float y = along_x ? c : (a + (b - a) * t);
+                data.vertices.push_back(extrude_vertex({ x, y, z }, layer_h, spacing));
+            }
         }
     }
     return data;
@@ -1230,11 +1238,44 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
     return median;
 }
 
+// Straight-down close zoom, real desktop resolution, many-layer part —
+// matches the "any area where lines cover most of the screen" repro rather
+// than --bench's smaller/simpler scene. Frame time scales ~linearly with
+// `layers` here (verified 40/100/200/400 all land within noise of the ratio
+// of layer counts) because every stacked layer pays full raymarch cost
+// regardless of whether it ends up occluded — there is currently no
+// occlusion culling for this shader (see NOTES.md "Performance"). Vary
+// `spacing` (denser infill) or `raymarch_steps` to probe other hypotheses;
+// spacing barely matters (2.25x more lines/layer -> ~15% more time) and
+// raymarch_steps barely matters (5x steps -> ~5% more time) — the prepass
+// that runs once per fragment regardless of hit/miss/step-count dominates.
+inline void run_profile_extreme(int layers = 150, float spacing = 0.45f, int raymarch_steps = 16)
+{
+    const libvgcode::GCodeInputData path = make_dense_block_path(layers, 40.f, spacing, 0.2f, 24);
+    const float top_z = 0.2f * static_cast<float>(layers);
+
+    RenderOptions opts;
+    opts.width          = 1920;
+    opts.height         = 1080;
+    opts.raymarch_steps = raymarch_steps;
+    opts.ortho          = true;
+    opts.cross_section  = libvgcode::EExtrusionCrossSection::Squeeze;
+    opts.ortho_half_h   = 1.5f; // ~3mm across the frame height
+
+    // Straight down: worst case for overdraw (all 40 layers stack behind
+    // every pixel with no horizontal separation, unlike an oblique angle).
+    const libvgcode::Vec3 center = { 0.f, 0.f, top_z };
+    const libvgcode::Vec3 eye    = { 0.f, 0.001f, top_z + 30.f };
+    const double ms = benchmark_scene_ms(path, eye, center, opts, "extrusion_preview_profile_extreme.png");
+    std::printf("PROFILE extreme close+top-down 1920x1080 layers=%d spacing=%.2f steps=%d: %.2f ms/frame (%.2f fps)\n",
+                layers, spacing, raymarch_steps, ms, ms > 0.0 ? 1000.0 / ms : 0.0);
+}
+
 // Benchmark the two views the app is slow in: zoomed close onto the block's
 // top surface (deep overdraw behind every pixel) and the whole bed in frame.
 inline void run_render_benchmark()
 {
-    const libvgcode::GCodeInputData path = make_dense_block_path();
+    const libvgcode::GCodeInputData path = make_dense_block_path(40, 40.f, 0.45f, 0.2f, 24);
     const float top_z = 0.2f * 40.f;
 
     RenderOptions opts;

@@ -1402,8 +1402,10 @@ void ViewerImpl::update_enabled_entities()
 
         // AABB over the CORE edges only (kept deliberately tight — empty
         // pixels dominate cost when zoomed out; the collar/end extensions
-        // below add the junction margins). Rays that enter a core box inside
-        // an ext bead are handled by the junction fixup instances, not here.
+        // below add the junction margins). A ray CAN still start inside the
+        // solid at a chunk boundary (the box face cuts into a bead); the
+        // fragment shader's backward-march handles that case at runtime
+        // (see Shaders.hpp main()) — there is no separate CPU-side fixup.
         Vec3 bmin = { 1e20f, 1e20f, 1e20f };
         Vec3 bmax = { -1e20f, -1e20f, -1e20f };
         float min_half = 1e20f;
