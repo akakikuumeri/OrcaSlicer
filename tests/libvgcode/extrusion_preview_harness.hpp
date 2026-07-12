@@ -329,15 +329,20 @@ struct RenderOptions
 {
     int   width              = 1280;
     int   height             = 960;
-    int   raymarch_steps     = 32;   // app default is 16
+    int   raymarch_steps     = 16;   // libvgcode / app default
     int   max_chunk_vertices = 24;
-    bool  tight_proxy        = false;
+    bool  tight_proxy        = true;
     float lod_min_bead_px    = 0.f;  // 0 = LOD off
     float px_per_mm          = 0.f;  // 0 = unset (ortho derives it automatically)
     bool  ortho              = false;
     float ortho_half_h       = 10.f; // world mm of half the viewport height (ortho only)
-    libvgcode::EExtrusionCrossSection cross_section = libvgcode::EExtrusionCrossSection::Oval;
+    libvgcode::EExtrusionCrossSection cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
     bool  debug_chunk_tint   = false;
+    // Zero means all layers. Otherwise render this contiguous range, as the
+    // preview layer slider does. Keeping this in the common render path makes
+    // production G-code scenes exercise the same visibility code as the app.
+    size_t visible_layer_first = 0;
+    size_t visible_layer_count = 0;
 };
 
 inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData& path_data,
@@ -359,12 +364,8 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.raymarch_steps     = opts.raymarch_steps;
     er.max_chunk_vertices = opts.max_chunk_vertices;
     er.tight_proxy        = opts.tight_proxy;
-    er.cross_section   = opts.cross_section;
-    er.shininess       = 48.f;
-    er.ambient         = 0.22f;
-    er.diffuse         = 0.72f;
-    er.specular        = 0.4f;
-    er.lod_min_bead_px = opts.lod_min_bead_px;
+    er.cross_section      = opts.cross_section;
+    er.lod_min_bead_px    = opts.lod_min_bead_px;
     er.debug_chunk_tint = opts.debug_chunk_tint;
     viewer.set_extrusion_render_settings(er);
     // Ortho px_per_mm is exact — same convention as GCodeViewer (viewport px / near-plane width).
@@ -375,6 +376,15 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
 
     libvgcode::GCodeInputData data = path_data;
     viewer.load(std::move(data));
+    if (opts.visible_layer_count != 0) {
+        const size_t layers = viewer.get_layers_count();
+        if (layers == 0)
+            throw std::runtime_error("cannot select layers from an empty G-code scene");
+        const size_t first = std::min(opts.visible_layer_first, layers - 1);
+        const size_t count = std::min(opts.visible_layer_count, layers - first);
+        viewer.set_layers_view_range(static_cast<libvgcode::Interval::value_type>(first),
+                                     static_cast<libvgcode::Interval::value_type>(first + count - 1));
+    }
 
     GLuint fbo = 0;
     GLuint color_tex = 0;
@@ -993,6 +1003,64 @@ inline libvgcode::GCodeInputData load_gcode_paths(const std::filesystem::path& g
     return libvgcode::convert(processor.get_result(), tool_colors, {}, conversion_viewer);
 }
 
+struct GCodeSceneBounds
+{
+    libvgcode::Vec3 min;
+    libvgcode::Vec3 max;
+    libvgcode::Vec3 center;
+    float           diagonal{ 1.f };
+    size_t          extrusion_vertex_count{ 0 };
+    size_t          layer_count{ 0 };
+};
+
+// Fit production G-code without letting a purge/prime line set the camera
+// scale. All vertices remain in the renderer; only the view framing is
+// trimmed. This is shared by the benchmark and screenshot scene sets.
+inline GCodeSceneBounds get_gcode_scene_bounds(const libvgcode::GCodeInputData& path)
+{
+    GCodeSceneBounds result;
+    result.min = { 1e9f, 1e9f, 1e9f };
+    result.max = { -1e9f, -1e9f, -1e9f };
+
+    std::vector<float> xs;
+    std::vector<float> ys;
+    xs.reserve(path.vertices.size());
+    ys.reserve(path.vertices.size());
+    for (const libvgcode::PathVertex& v : path.vertices) {
+        result.layer_count = std::max(result.layer_count, static_cast<size_t>(v.layer_id) + 1);
+        if (v.type != libvgcode::EMoveType::Extrude)
+            continue;
+        ++result.extrusion_vertex_count;
+        xs.push_back(v.position[0]);
+        ys.push_back(v.position[1]);
+        for (int i = 0; i < 3; ++i) {
+            result.min[i] = std::min(result.min[i], v.position[i]);
+            result.max[i] = std::max(result.max[i], v.position[i]);
+        }
+    }
+    if (result.extrusion_vertex_count == 0)
+        throw std::runtime_error("G-code scene has no extrusion vertices");
+
+    if (xs.size() >= 100) {
+        std::sort(xs.begin(), xs.end());
+        std::sort(ys.begin(), ys.end());
+        const size_t trim = xs.size() / 100;
+        result.min[0] = xs[trim];
+        result.max[0] = xs[xs.size() - 1 - trim];
+        result.min[1] = ys[trim];
+        result.max[1] = ys[ys.size() - 1 - trim];
+    }
+    result.center = {
+        0.5f * (result.min[0] + result.max[0]),
+        0.5f * (result.min[1] + result.max[1]),
+        0.5f * (result.min[2] + result.max[2]),
+    };
+    const float dx = result.max[0] - result.min[0];
+    const float dy = result.max[1] - result.min[1];
+    result.diagonal = std::max(std::sqrt(dx * dx + dy * dy), 1.f);
+    return result;
+}
+
 // Render a real G-code file from an oblique app-like viewpoint at app-default
 // settings — the acceptance scene for "no lines showing through others at
 // wrong depth" on production data.
@@ -1002,57 +1070,16 @@ inline void render_gcode_file_preview(const std::filesystem::path& gcode_path,
                                       int height = 1200)
 {
     const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
-
-    size_t n_extrude = 0;
-    for (const libvgcode::PathVertex& v : path.vertices)
-        if (v.type == libvgcode::EMoveType::Extrude)
-            ++n_extrude;
-    std::printf("gcode scene: %zu vertices (%zu extrude)\n", path.vertices.size(), n_extrude);
-
-    libvgcode::Vec3 bb_min = { 1e9f, 1e9f, 1e9f };
-    libvgcode::Vec3 bb_max = { -1e9f, -1e9f, -1e9f };
-    std::vector<float> xs;
-    std::vector<float> ys;
-    xs.reserve(n_extrude);
-    ys.reserve(n_extrude);
-    for (const libvgcode::PathVertex& v : path.vertices) {
-        if (v.type != libvgcode::EMoveType::Extrude)
-            continue;
-        xs.push_back(v.position[0]);
-        ys.push_back(v.position[1]);
-        for (int i = 0; i < 3; ++i) {
-            bb_min[i] = std::min(bb_min[i], v.position[i]);
-            bb_max[i] = std::max(bb_max[i], v.position[i]);
-        }
-    }
-    // A short purge/prime line can be far away from the print and makes a
-    // whole-part framing almost empty. Trim only the outer 1% of extrusion
-    // points per axis for camera fitting; all paths remain rendered.
-    if (xs.size() >= 100) {
-        std::sort(xs.begin(), xs.end());
-        std::sort(ys.begin(), ys.end());
-        const size_t trim = xs.size() / 100;
-        bb_min[0] = xs[trim];
-        bb_max[0] = xs[xs.size() - 1 - trim];
-        bb_min[1] = ys[trim];
-        bb_max[1] = ys[ys.size() - 1 - trim];
-    }
-    const libvgcode::Vec3 center = {
-        0.5f * (bb_min[0] + bb_max[0]),
-        0.5f * (bb_min[1] + bb_max[1]),
-        0.5f * (bb_min[2] + bb_max[2]),
-    };
-    const float dx = bb_max[0] - bb_min[0];
-    const float dy = bb_max[1] - bb_min[1];
-    const float diag = std::max(std::sqrt(dx * dx + dy * dy), 1.f);
+    const GCodeSceneBounds scene = get_gcode_scene_bounds(path);
+    std::printf("gcode scene: %zu vertices (%zu extrude)\n", path.vertices.size(), scene.extrusion_vertex_count);
     std::printf("gcode scene: bbox (%.2f %.2f %.2f)-(%.2f %.2f %.2f) diag %.2f\n",
-                bb_min[0], bb_min[1], bb_min[2], bb_max[0], bb_max[1], bb_max[2], diag);
+                scene.min[0], scene.min[1], scene.min[2], scene.max[0], scene.max[1], scene.max[2], scene.diagonal);
     // Perspective FOV is PI*0.12 (~21.6 deg): the whole part fits at an eye
     // distance of ~2.6 diagonals.
     const libvgcode::Vec3 eye = {
-        center[0] + 0.02f * diag,
-        center[1] - 0.02f * diag,
-        center[2] + 2.6f * diag,
+        scene.center[0] + 0.02f * scene.diagonal,
+        scene.center[1] - 0.02f * scene.diagonal,
+        scene.center[2] + 2.6f * scene.diagonal,
     };
 
     RenderOptions opts;
@@ -1060,9 +1087,9 @@ inline void render_gcode_file_preview(const std::filesystem::path& gcode_path,
     opts.height             = height;
     opts.raymarch_steps     = 16;   // app default
     opts.max_chunk_vertices = 24;   // app default
-    opts.px_per_mm          = static_cast<float>(height) / diag;
+    opts.px_per_mm          = static_cast<float>(height) / scene.diagonal;
     opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
-    render_preview_png(output_path, path, eye, center, opts);
+    render_preview_png(output_path, path, eye, scene.center, opts);
 }
 
 // Single junction filling the frame — for inspecting cap/elbow depth details.
@@ -1430,47 +1457,9 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
                                 int fragment_profile_mode = 0, int max_chunk_vertices = 24, bool tight_proxy = false)
 {
     const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
-
-    size_t n_extrude = 0;
-    for (const libvgcode::PathVertex& v : path.vertices)
-        if (v.type == libvgcode::EMoveType::Extrude)
-            ++n_extrude;
-
-    libvgcode::Vec3 bb_min = { 1e9f, 1e9f, 1e9f };
-    libvgcode::Vec3 bb_max = { -1e9f, -1e9f, -1e9f };
-    std::vector<float> xs;
-    std::vector<float> ys;
-    xs.reserve(n_extrude);
-    ys.reserve(n_extrude);
-    for (const libvgcode::PathVertex& v : path.vertices) {
-        if (v.type != libvgcode::EMoveType::Extrude)
-            continue;
-        xs.push_back(v.position[0]);
-        ys.push_back(v.position[1]);
-        for (int i = 0; i < 3; ++i) {
-            bb_min[i] = std::min(bb_min[i], v.position[i]);
-            bb_max[i] = std::max(bb_max[i], v.position[i]);
-        }
-    }
-    if (xs.size() >= 100) {
-        std::sort(xs.begin(), xs.end());
-        std::sort(ys.begin(), ys.end());
-        const size_t trim = xs.size() / 100;
-        bb_min[0] = xs[trim];
-        bb_max[0] = xs[xs.size() - 1 - trim];
-        bb_min[1] = ys[trim];
-        bb_max[1] = ys[ys.size() - 1 - trim];
-    }
-    const libvgcode::Vec3 center = {
-        0.5f * (bb_min[0] + bb_max[0]),
-        0.5f * (bb_min[1] + bb_max[1]),
-        0.5f * (bb_min[2] + bb_max[2]),
-    };
-    const float dx = bb_max[0] - bb_min[0];
-    const float dy = bb_max[1] - bb_min[1];
-    const float diag = std::max(std::sqrt(dx * dx + dy * dy), 1.f);
+    const GCodeSceneBounds scene = get_gcode_scene_bounds(path);
     std::printf("gcode bench scene: %zu vertices (%zu extrude), bbox diag %.2f mm\n",
-                path.vertices.size(), n_extrude, diag);
+                path.vertices.size(), scene.extrusion_vertex_count, scene.diagonal);
 
     RenderOptions opts;
     opts.width          = 1920;
@@ -1488,17 +1477,17 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
     constexpr float yaw         = 65.0f * deg_to_rad; // 45-degree rear + 20-degree yaw
     constexpr float elevation   = 65.0f * deg_to_rad; // 45-degree rear + 20-degree image-X tilt
     constexpr float camera_distance = 1.5f;
-    const float horizontal      = camera_distance * diag * std::cos(elevation);
+    const float horizontal      = camera_distance * scene.diagonal * std::cos(elevation);
     const libvgcode::Vec3 whole_eye = {
-        center[0] + horizontal * std::cos(yaw),
-        center[1] - horizontal * std::sin(yaw),
-        center[2] + camera_distance * diag * std::sin(elevation),
+        scene.center[0] + horizontal * std::cos(yaw),
+        scene.center[1] - horizontal * std::sin(yaw),
+        scene.center[2] + camera_distance * scene.diagonal * std::sin(elevation),
     };
     {
         opts.ortho = false;
-        opts.px_per_mm = static_cast<float>(opts.height) / diag;
+        opts.px_per_mm = static_cast<float>(opts.height) / scene.diagonal;
         FrameBenchmarkBreakdown timing;
-        const double ms = benchmark_scene_ms(path, whole_eye, center, opts, "extrusion_preview_gcode_bench_whole.png", &timing,
+        const double ms = benchmark_scene_ms(path, whole_eye, scene.center, opts, "extrusion_preview_gcode_bench_whole.png", &timing,
                                              0, fragment_profile_mode);
         std::printf("gcode bench: whole part %.2f ms/frame (%.1f fps); clear submit %.2f ms, render submit %.2f ms, GPU wait %.2f ms\n",
                     ms, ms > 0.0 ? 1000.0 / ms : 0.0,
@@ -1510,8 +1499,8 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
 
     // Close zoom on the bbox center, straight down from above — worst case
     // for overdraw, matching how a user actually zooms in on a dense area.
-    const libvgcode::Vec3 close_center = { center[0] + offset_x, center[1] + offset_y, center[2] };
-    const libvgcode::Vec3 close_eye    = { close_center[0], close_center[1] + 0.001f, close_center[2] + 0.5f * diag };
+    const libvgcode::Vec3 close_center = { scene.center[0] + offset_x, scene.center[1] + offset_y, scene.center[2] };
+    const libvgcode::Vec3 close_eye    = { close_center[0], close_center[1] + 0.001f, close_center[2] + 0.5f * scene.diagonal };
     {
         opts.ortho = true;
         opts.ortho_half_h = close_half_h;
@@ -1522,9 +1511,7 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
     }
 
     if (layer_scaling) {
-        size_t total_layers = 0;
-        for (const libvgcode::PathVertex& v : path.vertices)
-            total_layers = std::max(total_layers, static_cast<size_t>(v.layer_id) + 1);
+        const size_t total_layers = scene.layer_count;
 
         std::vector<size_t> layer_counts = { 1, 10 };
         for (size_t percent = 10; percent <= 100; percent += 10)
@@ -1535,8 +1522,8 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
         std::printf("gcode bench layer scaling: %zu total layers; visible bottom layers -> whole/close ms\n", total_layers);
         for (const size_t layers : layer_counts) {
             opts.ortho = false;
-            opts.px_per_mm = static_cast<float>(opts.height) / diag;
-            const double whole_ms = benchmark_scene_ms(path, whole_eye, center, opts, {}, nullptr, layers, fragment_profile_mode);
+            opts.px_per_mm = static_cast<float>(opts.height) / scene.diagonal;
+            const double whole_ms = benchmark_scene_ms(path, whole_eye, scene.center, opts, {}, nullptr, layers, fragment_profile_mode);
 
             opts.ortho = true;
             opts.ortho_half_h = close_half_h;
@@ -1545,6 +1532,69 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
                         (layers * 100 + total_layers / 2) / total_layers, whole_ms, close_ms);
         }
     }
+}
+
+// Production acceptance set for the bundled 3DBenchy. The scenes intentionally
+// use the libvgcode defaults instead of fixture-only lighting, so their
+// extrusion material and tight-proxy path match the application's preview.
+// They cover the user-visible layer slider states as well as distinct camera
+// directions: one top layer, a close oblique slice, a side-on stack, and the
+// complete isometric model.
+inline void render_benchy_scene_set(const std::filesystem::path& gcode_path,
+                                    const std::filesystem::path& output_dir)
+{
+    const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
+    const GCodeSceneBounds scene = get_gcode_scene_bounds(path);
+    if (scene.layer_count == 0)
+        throw std::runtime_error("Benchy scene has no layers");
+
+    std::filesystem::create_directories(output_dir);
+    RenderOptions opts;
+    opts.width = 1920;
+    opts.height = 1080;
+
+    const libvgcode::Vec3 top_center = { scene.center[0], scene.center[1], scene.max[2] };
+    const libvgcode::Vec3 top_eye = { top_center[0], top_center[1] + 0.001f, top_center[2] + 0.5f * scene.diagonal };
+
+    opts.ortho = true;
+    opts.ortho_half_h = 3.f;
+    opts.visible_layer_first = scene.layer_count - 1;
+    opts.visible_layer_count = 1;
+    render_preview_png(output_dir / "benchy_top_001_layer.png", path, top_eye, top_center, opts);
+
+    const size_t close_layers = std::min<size_t>(24, scene.layer_count);
+    opts.ortho_half_h = 8.f;
+    opts.visible_layer_first = scene.layer_count - close_layers;
+    opts.visible_layer_count = close_layers;
+    const libvgcode::Vec3 close_eye = { top_center[0] + 12.f, top_center[1] - 14.f, top_center[2] + 15.f };
+    render_preview_png(output_dir / "benchy_oblique_024_layers.png", path, close_eye, top_center, opts);
+
+    const size_t side_layers = std::min<size_t>(96, scene.layer_count);
+    opts.ortho_half_h = 18.f;
+    opts.visible_layer_first = scene.layer_count - side_layers;
+    opts.visible_layer_count = side_layers;
+    const libvgcode::Vec3 side_center = { top_center[0], top_center[1], top_center[2] - 8.f };
+    const libvgcode::Vec3 side_eye = { side_center[0] - 4.f, side_center[1] - 32.f, side_center[2] + 9.f };
+    render_preview_png(output_dir / "benchy_side_096_layers.png", path, side_eye, side_center, opts);
+
+    constexpr float deg_to_rad = libvgcode::PI / 180.0f;
+    constexpr float yaw = 65.0f * deg_to_rad;       // 45-degree rear + 20-degree yaw
+    constexpr float elevation = 65.0f * deg_to_rad; // 45-degree rear + 20-degree image-X tilt
+    constexpr float camera_distance = 1.5f;
+    const float horizontal = camera_distance * scene.diagonal * std::cos(elevation);
+    const libvgcode::Vec3 whole_eye = {
+        scene.center[0] + horizontal * std::cos(yaw),
+        scene.center[1] - horizontal * std::sin(yaw),
+        scene.center[2] + camera_distance * scene.diagonal * std::sin(elevation),
+    };
+    opts.ortho = false;
+    opts.px_per_mm = static_cast<float>(opts.height) / scene.diagonal;
+    opts.visible_layer_first = 0;
+    opts.visible_layer_count = 0;
+    render_preview_png(output_dir / "benchy_isometric_all_layers.png", path, whole_eye, scene.center, opts);
+
+    std::printf("Wrote Benchy scene set to %s (1, %zu, %zu, and all %zu layers)\n",
+                output_dir.string().c_str(), close_layers, side_layers, scene.layer_count);
 }
 
 inline void run_gcode_chunk_scaling(const std::filesystem::path& gcode_path)

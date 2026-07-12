@@ -15,6 +15,53 @@ cmake --build build --config RelWithDebInfo --target all --
 cmake --build . --config %build_type% --target ALL_BUILD -- -m
 ```
 
+## Windows renderer continuity
+
+The shared Windows renderer checkout is `C:\Users\akaki\projects\OrcaSlicer` on
+`local/tight-proxy`. Its prepared dependency prefix is
+`deps\build\OrcaSlicer_dep`, and its configured Visual Studio build is `build\`.
+For renderer work, stay in this checkout and reuse that build directory. Do not
+create a new worktree, copy a build tree, or rerun CMake merely to run a test:
+CMake records absolute source paths, so those actions invalidate the warmed
+cache and trigger a large rebuild.
+
+Before touching renderer code, check the checkout but preserve unrelated work:
+
+```powershell
+git status --short --branch
+```
+
+Build only the target being changed, then run the bundled real-G-code scene:
+
+```powershell
+.\scripts\build_windows_target.cmd renderer
+& .\build\tests\libvgcode\Release\extrusion_preview_render.exe --benchy-scenes .\build\tests\libvgcode\benchy-scenes
+ctest --test-dir build -C Release -R extrusion_preview_benchy_scenes --output-on-failure
+```
+
+`--benchy-scenes` writes four production 3DBenchy views (1, 24, 96, and all
+visible layers) into the output directory. They use `libvgcode`'s application
+defaults, including the enabled tight proxies; provide their absolute paths to
+the user for visual review. The harness validates the preview renderer, not
+the surrounding GUI chrome, bed, or sidebar.
+
+To build and launch the app after renderer changes:
+
+```powershell
+.\scripts\build_windows_target.cmd app
+& .\build\src\Release\orca-slicer.exe
+```
+
+The build helper starts the Visual Studio x64 toolchain and collapses the
+duplicate `Path`/`PATH` entries that otherwise make MSBuild fail with
+`MSB6001`. If it fails, do not retry with CMake, reconfigure, copy build
+folders, or rebuild dependencies; report the exact target and error instead.
+
+Only configure a new build if both `build\CMakeCache.txt` and the prepared
+dependency prefix are absent. That is a fresh-machine setup problem, not a
+renderer-test step. Do not remove Git locks, reset, stash, prune worktrees, or
+switch branches while another task may be using this checkout.
+
 ## Testing
 
 Catch2 framework. Tests in `tests/` directory.

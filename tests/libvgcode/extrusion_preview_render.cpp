@@ -19,6 +19,8 @@ int main(int argc, char* argv[])
         std::filesystem::path gcode_out = "extrusion_preview_gcode.png";
         bool bench = false;
         bool profile_extreme = false;
+        bool benchy_scenes = false;
+        std::filesystem::path benchy_scene_dir = "benchy-scenes";
         std::filesystem::path gcode_bench;
         float gcode_bench_half_h = 3.f;
         float gcode_bench_offset_x = 0.f;
@@ -34,6 +36,11 @@ int main(int argc, char* argv[])
                 bench = true;
             else if (arg == "--profile-extreme")
                 profile_extreme = true;
+            else if (arg == "--benchy" || arg == "--benchy-scenes") {
+                benchy_scenes = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-')
+                    benchy_scene_dir = argv[++i];
+            }
             else if (arg == "--gcode-bench" && i + 1 < argc)
                 gcode_bench = argv[++i];
             else if (arg == "--gcode-bench-zoom" && i + 1 < argc)
@@ -63,7 +70,8 @@ int main(int argc, char* argv[])
             else if (arg == "--out-lod" && i + 1 < argc)
                 out_lod = argv[++i];
             else if (arg == "--help" || arg == "-h") {
-                std::cout << "Usage: extrusion_preview_render [--out-l path] [--out-arc path] [--out-grazing path] [--out-lod path]\n";
+                std::cout << "Usage: extrusion_preview_render [--benchy-scenes [output-dir]] [--gcode-bench path]"
+                             " [--out-l path] [--out-arc path] [--out-grazing path] [--out-lod path]\n";
                 return 0;
             }
         }
@@ -74,6 +82,10 @@ int main(int argc, char* argv[])
         }
         if (profile_extreme) {
             extrusion_preview::run_profile_extreme();
+            return 0;
+        }
+        if (benchy_scenes) {
+            extrusion_preview::render_benchy_scene_set(VGCODE_BENCHY_GCODE_PATH, benchy_scene_dir);
             return 0;
         }
         if (!gcode_bench.empty()) {

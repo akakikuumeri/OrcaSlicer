@@ -18,6 +18,17 @@ target_compile_definitions(extrusion_preview_render PRIVATE
 )
 set_property(TARGET extrusion_preview_render PROPERTY FOLDER "tests")
 
+# Real sliced geometry, representative app settings, and layer-slider states.
+# The executable throws on GL/render/PNG failure; the generated images stay in
+# the build tree for visual inspection instead of dirtying the source checkout.
+add_test(NAME extrusion_preview_benchy_scenes
+    COMMAND $<TARGET_FILE:extrusion_preview_render> --benchy-scenes "${CMAKE_CURRENT_BINARY_DIR}/benchy-scenes"
+)
+set_tests_properties(extrusion_preview_benchy_scenes PROPERTIES
+    LABELS "libvgcode;render"
+    TIMEOUT 180
+)
+
 add_executable(${_TEST_NAME}_tests
     ${_TEST_NAME}_tests.cpp
 )
