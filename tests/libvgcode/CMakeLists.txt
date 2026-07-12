@@ -3,7 +3,15 @@ get_filename_component(_TEST_NAME ${CMAKE_CURRENT_LIST_DIR} NAME)
 add_executable(extrusion_preview_render
     extrusion_preview_render.cpp
 )
-target_link_libraries(extrusion_preview_render PRIVATE libvgcode glad glfw OpenGL::GL PNG::PNG)
+target_link_libraries(extrusion_preview_render PRIVATE
+    libslic3r_gui libvgcode glad glfw OpenGL::GL PNG::PNG
+)
+if (WIN32)
+    target_link_libraries(extrusion_preview_render PRIVATE
+        ${CMAKE_PREFIX_PATH}/lib/libgmp-10.lib
+        ${CMAKE_PREFIX_PATH}/lib/libmpfr-4.lib
+    )
+endif()
 target_include_directories(extrusion_preview_render PRIVATE ${CMAKE_SOURCE_DIR}/src)
 set_property(TARGET extrusion_preview_render PROPERTY FOLDER "tests")
 

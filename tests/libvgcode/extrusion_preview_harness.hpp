@@ -7,6 +7,8 @@
 #include "libvgcode/include/Viewer.hpp"
 #include "libvgcode/include/GCodeInputData.hpp"
 #include "libvgcode/src/Shaders.hpp"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "slic3r/GUI/LibVGCode/LibVGCodeWrapper.hpp"
 
 #include <png.h>
 
@@ -855,7 +857,7 @@ inline void render_var_width_field_preview(const std::filesystem::path& output_p
 // annotations. Emits a vertex PAIR per move exactly like GCodeProcessor —
 // the duplicate vertex at every G1 boundary is what shreds chunks in the
 // app, so real-data scenes must have them.
-inline libvgcode::GCodeInputData load_gcode_paths(const std::filesystem::path& gcode_path)
+inline libvgcode::GCodeInputData load_gcode_paths_legacy(const std::filesystem::path& gcode_path)
 {
     std::ifstream in(gcode_path);
     if (!in)
@@ -923,7 +925,11 @@ inline libvgcode::GCodeInputData load_gcode_paths(const std::filesystem::path& g
             else if (!std::isnan(val_after("LAYER_HEIGHT:")))
                 height = val_after("LAYER_HEIGHT:");
             else if (c.find("CHANGE_LAYER") != std::string::npos) {
-                ++layer;
+                // The first layer must remain layer 0: Layers::update()
+                // requires sequential IDs beginning there. Subsequent layer
+                // markers advance it normally.
+                if (in_body)
+                    ++layer;
                 in_body = true;
             }
             continue;
@@ -960,12 +966,29 @@ inline libvgcode::GCodeInputData load_gcode_paths(const std::filesystem::path& g
         }
         if (has_xy && has_e && e > 0.f)
             push_pair(from, to, libvgcode::EMoveType::Extrude);
-        else if (has_xy && !has_e)
-            push_pair(from, to, libvgcode::EMoveType::Travel);
-        // Wipe/retract/unretract are outside this minimal extrusion loader.
+        // This harness renders extrusion geometry only. Keep the current
+        // position in sync for subsequent G1 moves, but do not emit travel,
+        // wipe, retract, or unretract paths into the tube renderer.
         x = nx; y = ny; z = nz;
     }
     return data;
+}
+
+// Production G-code path: the same GCodeProcessor result and libvgcode
+// conversion that GCodeViewer::load_as_gcode() uses in the full application.
+// This preserves move classification, dimensions, layer IDs, and option moves
+// instead of trying to infer extrusion from raw G1 commands in the harness.
+inline libvgcode::GCodeInputData load_gcode_paths(const std::filesystem::path& gcode_path)
+{
+    Slic3r::GCodeProcessor::s_IsBBLPrinter = true;
+    Slic3r::GCodeProcessor processor;
+    processor.process_file(gcode_path.string());
+
+    const std::vector<std::string> tool_colors = {
+        "#F44336", "#FF9800", "#FFEB3B", "#4CAF50", "#2196F3", "#9C27B0", "#FFFFFF"
+    };
+    libvgcode::Viewer conversion_viewer;
+    return libvgcode::convert(processor.get_result(), tool_colors, {}, conversion_viewer);
 }
 
 // Render a real G-code file from an oblique app-like viewpoint at app-default
@@ -986,13 +1009,31 @@ inline void render_gcode_file_preview(const std::filesystem::path& gcode_path,
 
     libvgcode::Vec3 bb_min = { 1e9f, 1e9f, 1e9f };
     libvgcode::Vec3 bb_max = { -1e9f, -1e9f, -1e9f };
+    std::vector<float> xs;
+    std::vector<float> ys;
+    xs.reserve(n_extrude);
+    ys.reserve(n_extrude);
     for (const libvgcode::PathVertex& v : path.vertices) {
         if (v.type != libvgcode::EMoveType::Extrude)
             continue;
+        xs.push_back(v.position[0]);
+        ys.push_back(v.position[1]);
         for (int i = 0; i < 3; ++i) {
             bb_min[i] = std::min(bb_min[i], v.position[i]);
             bb_max[i] = std::max(bb_max[i], v.position[i]);
         }
+    }
+    // A short purge/prime line can be far away from the print and makes a
+    // whole-part framing almost empty. Trim only the outer 1% of extrusion
+    // points per axis for camera fitting; all paths remain rendered.
+    if (xs.size() >= 100) {
+        std::sort(xs.begin(), xs.end());
+        std::sort(ys.begin(), ys.end());
+        const size_t trim = xs.size() / 100;
+        bb_min[0] = xs[trim];
+        bb_max[0] = xs[xs.size() - 1 - trim];
+        bb_min[1] = ys[trim];
+        bb_max[1] = ys[ys.size() - 1 - trim];
     }
     const libvgcode::Vec3 center = {
         0.5f * (bb_min[0] + bb_max[0]),
@@ -1316,13 +1357,28 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
 
     libvgcode::Vec3 bb_min = { 1e9f, 1e9f, 1e9f };
     libvgcode::Vec3 bb_max = { -1e9f, -1e9f, -1e9f };
+    std::vector<float> xs;
+    std::vector<float> ys;
+    xs.reserve(n_extrude);
+    ys.reserve(n_extrude);
     for (const libvgcode::PathVertex& v : path.vertices) {
         if (v.type != libvgcode::EMoveType::Extrude)
             continue;
+        xs.push_back(v.position[0]);
+        ys.push_back(v.position[1]);
         for (int i = 0; i < 3; ++i) {
             bb_min[i] = std::min(bb_min[i], v.position[i]);
             bb_max[i] = std::max(bb_max[i], v.position[i]);
         }
+    }
+    if (xs.size() >= 100) {
+        std::sort(xs.begin(), xs.end());
+        std::sort(ys.begin(), ys.end());
+        const size_t trim = xs.size() / 100;
+        bb_min[0] = xs[trim];
+        bb_max[0] = xs[xs.size() - 1 - trim];
+        bb_min[1] = ys[trim];
+        bb_max[1] = ys[ys.size() - 1 - trim];
     }
     const libvgcode::Vec3 center = {
         0.5f * (bb_min[0] + bb_max[0]),
@@ -1341,10 +1397,20 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
     opts.raymarch_steps = 16;
     opts.cross_section  = libvgcode::EExtrusionCrossSection::Squeeze;
 
-    // Whole-part, perspective — same framing as render_gcode_file_preview.
+    // Official real-G-code benchmark view: a 2x zoomed oblique whole-part
+    // view (45-degree rear, 20-degree image-X tilt, 20-degree yaw). It fills
+    // the viewport with real multi-layer geometry while retaining silhouettes
+    // and occlusion patterns that a bed-wide view hides.
     {
+        constexpr float deg_to_rad = libvgcode::PI / 180.0f;
+        constexpr float yaw         = 65.0f * deg_to_rad; // 45-degree rear + 20-degree yaw
+        constexpr float elevation   = 65.0f * deg_to_rad; // 45-degree rear + 20-degree image-X tilt
+        constexpr float camera_distance = 1.5f;
+        const float horizontal      = camera_distance * diag * std::cos(elevation);
         const libvgcode::Vec3 eye = {
-            center[0] + 0.02f * diag, center[1] - 0.02f * diag, center[2] + 2.6f * diag,
+            center[0] + horizontal * std::cos(yaw),
+            center[1] - horizontal * std::sin(yaw),
+            center[2] + camera_distance * diag * std::sin(elevation),
         };
         opts.ortho = false;
         opts.px_per_mm = static_cast<float>(opts.height) / diag;
