@@ -61,6 +61,14 @@ public:
     //
     void render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
 
+    // Enables synchronized per-frame profiling. This is intended for
+    // diagnostics only: it serializes GPU work and will reduce FPS.
+    void set_frame_profiling_enabled(bool enabled);
+    FrameRenderProfile get_last_frame_profile() const;
+    // Cumulative fragment checkpoints for diagnostics: 0 = full shader,
+    // 1 = guard/proxy, 2 = guard + edge prepass, 3 = through SDF hit solve.
+    void set_fragment_profile_mode(int mode);
+
     //
     // ************************************************************************
     // Settings

@@ -42,6 +42,21 @@ void Viewer::render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix)
     m_impl->render(view_matrix, projection_matrix);
 }
 
+void Viewer::set_frame_profiling_enabled(bool enabled)
+{
+    m_impl->set_frame_profiling_enabled(enabled);
+}
+
+FrameRenderProfile Viewer::get_last_frame_profile() const
+{
+    return m_impl->get_last_frame_profile();
+}
+
+void Viewer::set_fragment_profile_mode(int mode)
+{
+    m_impl->set_fragment_profile_mode(mode);
+}
+
 EViewType Viewer::get_view_type() const
 {
     return m_impl->get_view_type();

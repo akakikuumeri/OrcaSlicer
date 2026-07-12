@@ -91,8 +91,8 @@ struct ExtrusionRenderSettings
     // Phong terms (tuned for matte filament look)
     float ambient{ 0.15f };
     float diffuse{ 0.65f };
-    float specular{ 0.15f };
-    float shininess{ 4.0f };
+    float specular{ 0.3f };
+    float shininess{ 110.0f };
     // Extra fill light from below / behind (0 = off)
     float backlight{ 0.35f };
     // Fresnel-ish rim / edge light (0 = off)
@@ -108,6 +108,22 @@ struct ExtrusionRenderSettings
     // Debug: darken every second polyline chunk instance so chunk boundaries
     // (and the effect of Max chunk vertices) are visible on screen.
     bool  debug_chunk_tint{ false };
+    // Desktop-only tight overlapping edge proxies. Each proxy evaluates a
+    // small local SDF union instead of rasterizing a whole polyline-chunk box.
+    bool  tight_proxy{ true };
+};
+
+// Per-frame renderer timings. Values are populated only while explicit frame
+// profiling is enabled; profiling synchronizes the GPU and must stay off in
+// interactive rendering.
+struct FrameRenderProfile
+{
+    double segment_setup_ms{ 0.0 };
+    double nearest_bucket_ms{ 0.0 };
+    double guarded_buckets_ms{ 0.0 };
+    double depth_snapshot_ms{ 0.0 };
+    double options_ms{ 0.0 };
+    size_t bucket_count{ 0 };
 };
 
 //

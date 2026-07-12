@@ -331,6 +331,7 @@ struct RenderOptions
     int   height             = 960;
     int   raymarch_steps     = 32;   // app default is 16
     int   max_chunk_vertices = 24;
+    bool  tight_proxy        = false;
     float lod_min_bead_px    = 0.f;  // 0 = LOD off
     float px_per_mm          = 0.f;  // 0 = unset (ortho derives it automatically)
     bool  ortho              = false;
@@ -357,6 +358,7 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     libvgcode::ExtrusionRenderSettings er;
     er.raymarch_steps     = opts.raymarch_steps;
     er.max_chunk_vertices = opts.max_chunk_vertices;
+    er.tight_proxy        = opts.tight_proxy;
     er.cross_section   = opts.cross_section;
     er.shininess       = 48.f;
     er.ambient         = 0.22f;
@@ -1222,11 +1224,27 @@ inline libvgcode::GCodeInputData make_dense_block_path(int layers = 40,
 // Median GPU frame time for a scene/camera, app-default settings. Renders
 // warmup + timed frames with glFinish around each so the reading is the real
 // per-frame GPU+driver cost, not queue depth.
+struct FrameBenchmarkBreakdown {
+    double wall_ms{ 0.0 };
+    double clear_submit_ms{ 0.0 };
+    double cpu_submit_ms{ 0.0 };
+    double gpu_wait_ms{ 0.0 };
+    double segment_setup_ms{ 0.0 };
+    double nearest_bucket_ms{ 0.0 };
+    double guarded_buckets_ms{ 0.0 };
+    double depth_snapshot_ms{ 0.0 };
+    double options_ms{ 0.0 };
+    size_t bucket_count{ 0 };
+};
+
 inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
                                  libvgcode::Vec3 eye,
                                  libvgcode::Vec3 center,
                                  const RenderOptions& opts,
-                                 const std::filesystem::path& out_png = {})
+                                 const std::filesystem::path& out_png = {},
+                                 FrameBenchmarkBreakdown* breakdown = nullptr,
+                                 size_t visible_layer_count = 0,
+                                 int fragment_profile_mode = 0)
 {
     const int width  = opts.width;
     const int height = opts.height;
@@ -1237,10 +1255,13 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
     libvgcode::Viewer viewer;
     const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     viewer.init(version ? version : "3.2");
+    viewer.set_frame_profiling_enabled(true);
+    viewer.set_fragment_profile_mode(fragment_profile_mode);
 
     libvgcode::ExtrusionRenderSettings er;
     er.raymarch_steps     = opts.raymarch_steps;
     er.max_chunk_vertices = opts.max_chunk_vertices;
+    er.tight_proxy        = opts.tight_proxy;
     er.cross_section      = opts.cross_section;
     er.lod_min_bead_px    = opts.lod_min_bead_px;
     viewer.set_extrusion_render_settings(er);
@@ -1251,6 +1272,11 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
 
     libvgcode::GCodeInputData data = path_data;
     viewer.load(std::move(data));
+    if (visible_layer_count != 0) {
+        const size_t layers = viewer.get_layers_count();
+        viewer.set_layers_view_range(0, static_cast<libvgcode::Interval::value_type>(
+            std::min(visible_layer_count, layers) - 1));
+    }
 
     GLuint fbo = 0, color_tex = 0, depth_rb = 0;
     glGenFramebuffers(1, &fbo);
@@ -1280,19 +1306,73 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
 
     const int warmup = 3;
     const int timed  = 15;
-    std::vector<double> ms;
-    ms.reserve(timed);
+    std::vector<double> wall_ms;
+    std::vector<double> clear_submit_ms;
+    std::vector<double> cpu_submit_ms;
+    std::vector<double> gpu_wait_ms;
+    std::vector<double> segment_setup_ms;
+    std::vector<double> nearest_bucket_ms;
+    std::vector<double> guarded_buckets_ms;
+    std::vector<double> depth_snapshot_ms;
+    std::vector<double> options_ms;
+    wall_ms.reserve(timed);
+    clear_submit_ms.reserve(timed);
+    cpu_submit_ms.reserve(timed);
+    gpu_wait_ms.reserve(timed);
+    segment_setup_ms.reserve(timed);
+    nearest_bucket_ms.reserve(timed);
+    guarded_buckets_ms.reserve(timed);
+    depth_snapshot_ms.reserve(timed);
+    options_ms.reserve(timed);
+    size_t bucket_count = 0;
+
     for (int f = 0; f < warmup + timed; ++f) {
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        const auto t0 = std::chrono::steady_clock::now();
-        viewer.render(view, proj);
+        // Drain the preceding frame before starting this sample. This prevents
+        // CPU command submission from borrowing time from another frame.
         glFinish();
-        const auto t1 = std::chrono::steady_clock::now();
-        if (f >= warmup)
-            ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        const auto frame_begin = std::chrono::steady_clock::now();
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const auto clear_end = std::chrono::steady_clock::now();
+        const auto submit_begin = std::chrono::steady_clock::now();
+        viewer.render(view, proj);
+        const auto submit_end = std::chrono::steady_clock::now();
+        const libvgcode::FrameRenderProfile profile = viewer.get_last_frame_profile();
+        bucket_count = profile.bucket_count;
+        glFinish();
+        const auto frame_end = std::chrono::steady_clock::now();
+
+        if (f >= warmup) {
+            const double submit = std::chrono::duration<double, std::milli>(submit_end - submit_begin).count();
+            const double wall = std::chrono::duration<double, std::milli>(frame_end - frame_begin).count();
+            wall_ms.push_back(wall);
+            clear_submit_ms.push_back(std::chrono::duration<double, std::milli>(clear_end - frame_begin).count());
+            cpu_submit_ms.push_back(submit);
+            gpu_wait_ms.push_back(std::chrono::duration<double, std::milli>(frame_end - submit_end).count());
+            segment_setup_ms.push_back(profile.segment_setup_ms);
+            nearest_bucket_ms.push_back(profile.nearest_bucket_ms);
+            guarded_buckets_ms.push_back(profile.guarded_buckets_ms);
+            depth_snapshot_ms.push_back(profile.depth_snapshot_ms);
+            options_ms.push_back(profile.options_ms);
+        }
     }
-    std::sort(ms.begin(), ms.end());
-    const double median = ms[ms.size() / 2];
+
+    auto median = [](std::vector<double>& samples) {
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+    const double median_wall = median(wall_ms);
+    if (breakdown != nullptr) {
+        breakdown->wall_ms        = median_wall;
+        breakdown->clear_submit_ms = median(clear_submit_ms);
+        breakdown->cpu_submit_ms  = median(cpu_submit_ms);
+        breakdown->gpu_wait_ms    = median(gpu_wait_ms);
+        breakdown->segment_setup_ms = median(segment_setup_ms);
+        breakdown->nearest_bucket_ms = median(nearest_bucket_ms);
+        breakdown->guarded_buckets_ms = median(guarded_buckets_ms);
+        breakdown->depth_snapshot_ms = median(depth_snapshot_ms);
+        breakdown->options_ms = median(options_ms);
+        breakdown->bucket_count = bucket_count;
+    }
 
     if (!out_png.empty()) {
         std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
@@ -1305,7 +1385,7 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
     glDeleteTextures(1, &color_tex);
     glDeleteFramebuffers(1, &fbo);
     viewer.shutdown();
-    return median;
+    return median_wall;
 }
 
 // Straight-down close zoom, real desktop resolution, many-layer part —
@@ -1346,7 +1426,8 @@ inline void run_profile_extreme(int layers = 150, float spacing = 0.45f, int ray
 // cover most of the screen" scenario as run_profile_extreme, but on actual
 // sliced geometry instead of a synthetic block.
 inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float close_half_h = 3.f,
-                                float offset_x = 0.f, float offset_y = 0.f)
+                                float offset_x = 0.f, float offset_y = 0.f, bool layer_scaling = false,
+                                int fragment_profile_mode = 0, int max_chunk_vertices = 24, bool tight_proxy = false)
 {
     const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
 
@@ -1395,39 +1476,119 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
     opts.width          = 1920;
     opts.height         = 1080;
     opts.raymarch_steps = 16;
+    opts.max_chunk_vertices = max_chunk_vertices;
+    opts.tight_proxy = tight_proxy;
     opts.cross_section  = libvgcode::EExtrusionCrossSection::Squeeze;
 
     // Official real-G-code benchmark view: a 2x zoomed oblique whole-part
     // view (45-degree rear, 20-degree image-X tilt, 20-degree yaw). It fills
     // the viewport with real multi-layer geometry while retaining silhouettes
     // and occlusion patterns that a bed-wide view hides.
+    constexpr float deg_to_rad = libvgcode::PI / 180.0f;
+    constexpr float yaw         = 65.0f * deg_to_rad; // 45-degree rear + 20-degree yaw
+    constexpr float elevation   = 65.0f * deg_to_rad; // 45-degree rear + 20-degree image-X tilt
+    constexpr float camera_distance = 1.5f;
+    const float horizontal      = camera_distance * diag * std::cos(elevation);
+    const libvgcode::Vec3 whole_eye = {
+        center[0] + horizontal * std::cos(yaw),
+        center[1] - horizontal * std::sin(yaw),
+        center[2] + camera_distance * diag * std::sin(elevation),
+    };
     {
-        constexpr float deg_to_rad = libvgcode::PI / 180.0f;
-        constexpr float yaw         = 65.0f * deg_to_rad; // 45-degree rear + 20-degree yaw
-        constexpr float elevation   = 65.0f * deg_to_rad; // 45-degree rear + 20-degree image-X tilt
-        constexpr float camera_distance = 1.5f;
-        const float horizontal      = camera_distance * diag * std::cos(elevation);
-        const libvgcode::Vec3 eye = {
-            center[0] + horizontal * std::cos(yaw),
-            center[1] - horizontal * std::sin(yaw),
-            center[2] + camera_distance * diag * std::sin(elevation),
-        };
         opts.ortho = false;
         opts.px_per_mm = static_cast<float>(opts.height) / diag;
-        const double ms = benchmark_scene_ms(path, eye, center, opts, "extrusion_preview_gcode_bench_whole.png");
-        std::printf("gcode bench: whole part %.2f ms/frame (%.1f fps)\n", ms, ms > 0.0 ? 1000.0 / ms : 0.0);
+        FrameBenchmarkBreakdown timing;
+        const double ms = benchmark_scene_ms(path, whole_eye, center, opts, "extrusion_preview_gcode_bench_whole.png", &timing,
+                                             0, fragment_profile_mode);
+        std::printf("gcode bench: whole part %.2f ms/frame (%.1f fps); clear submit %.2f ms, render submit %.2f ms, GPU wait %.2f ms\n",
+                    ms, ms > 0.0 ? 1000.0 / ms : 0.0,
+                    timing.clear_submit_ms, timing.cpu_submit_ms, timing.gpu_wait_ms);
+        std::printf("gcode bench GPU breakdown: %zu buckets, setup %.2f ms, nearest bucket %.2f ms, guarded buckets %.2f ms, depth snapshots %.2f ms, options %.2f ms\n",
+                    timing.bucket_count, timing.segment_setup_ms, timing.nearest_bucket_ms, timing.guarded_buckets_ms,
+                    timing.depth_snapshot_ms, timing.options_ms);
     }
 
     // Close zoom on the bbox center, straight down from above — worst case
     // for overdraw, matching how a user actually zooms in on a dense area.
+    const libvgcode::Vec3 close_center = { center[0] + offset_x, center[1] + offset_y, center[2] };
+    const libvgcode::Vec3 close_eye    = { close_center[0], close_center[1] + 0.001f, close_center[2] + 0.5f * diag };
     {
-        const libvgcode::Vec3 close_center = { center[0] + offset_x, center[1] + offset_y, center[2] };
-        const libvgcode::Vec3 close_eye    = { close_center[0], close_center[1] + 0.001f, close_center[2] + 0.5f * diag };
         opts.ortho = true;
         opts.ortho_half_h = close_half_h;
-        const double ms = benchmark_scene_ms(path, close_eye, close_center, opts, "extrusion_preview_gcode_bench_close.png");
+        const double ms = benchmark_scene_ms(path, close_eye, close_center, opts, "extrusion_preview_gcode_bench_close.png",
+                                             nullptr, 0, fragment_profile_mode);
         std::printf("gcode bench: close zoom (half_h=%.1fmm) %.2f ms/frame (%.1f fps)\n",
                     close_half_h, ms, ms > 0.0 ? 1000.0 / ms : 0.0);
+    }
+
+    if (layer_scaling) {
+        size_t total_layers = 0;
+        for (const libvgcode::PathVertex& v : path.vertices)
+            total_layers = std::max(total_layers, static_cast<size_t>(v.layer_id) + 1);
+
+        std::vector<size_t> layer_counts = { 1, 10 };
+        for (size_t percent = 10; percent <= 100; percent += 10)
+            layer_counts.push_back(std::max<size_t>(1, (total_layers * percent + 99) / 100));
+        std::sort(layer_counts.begin(), layer_counts.end());
+        layer_counts.erase(std::unique(layer_counts.begin(), layer_counts.end()), layer_counts.end());
+
+        std::printf("gcode bench layer scaling: %zu total layers; visible bottom layers -> whole/close ms\n", total_layers);
+        for (const size_t layers : layer_counts) {
+            opts.ortho = false;
+            opts.px_per_mm = static_cast<float>(opts.height) / diag;
+            const double whole_ms = benchmark_scene_ms(path, whole_eye, center, opts, {}, nullptr, layers, fragment_profile_mode);
+
+            opts.ortho = true;
+            opts.ortho_half_h = close_half_h;
+            const double close_ms = benchmark_scene_ms(path, close_eye, close_center, opts, {}, nullptr, layers, fragment_profile_mode);
+            std::printf("  %4zu (%3zu%%): %7.2f / %7.2f ms\n", layers,
+                        (layers * 100 + total_layers / 2) / total_layers, whole_ms, close_ms);
+        }
+    }
+}
+
+inline void run_gcode_chunk_scaling(const std::filesystem::path& gcode_path)
+{
+    const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
+    libvgcode::Vec3 bb_min = { 1e9f, 1e9f, 1e9f };
+    libvgcode::Vec3 bb_max = { -1e9f, -1e9f, -1e9f };
+    std::vector<float> xs;
+    std::vector<float> ys;
+    for (const libvgcode::PathVertex& v : path.vertices) {
+        if (v.type != libvgcode::EMoveType::Extrude)
+            continue;
+        xs.push_back(v.position[0]);
+        ys.push_back(v.position[1]);
+        for (int i = 0; i < 3; ++i) {
+            bb_min[i] = std::min(bb_min[i], v.position[i]);
+            bb_max[i] = std::max(bb_max[i], v.position[i]);
+        }
+    }
+    std::sort(xs.begin(), xs.end());
+    std::sort(ys.begin(), ys.end());
+    const size_t trim = xs.size() / 100;
+    bb_min[0] = xs[trim];
+    bb_max[0] = xs[xs.size() - 1 - trim];
+    bb_min[1] = ys[trim];
+    bb_max[1] = ys[ys.size() - 1 - trim];
+    const libvgcode::Vec3 center = { 0.5f * (bb_min[0] + bb_max[0]), 0.5f * (bb_min[1] + bb_max[1]), 0.5f * (bb_min[2] + bb_max[2]) };
+    const float dx = bb_max[0] - bb_min[0];
+    const float dy = bb_max[1] - bb_min[1];
+    const float diag = std::max(std::sqrt(dx * dx + dy * dy), 1.f);
+    constexpr float angle = 65.0f * libvgcode::PI / 180.0f;
+    const float horizontal = 1.5f * diag * std::cos(angle);
+    const libvgcode::Vec3 eye = { center[0] + horizontal * std::cos(angle), center[1] - horizontal * std::sin(angle), center[2] + 1.5f * diag * std::sin(angle) };
+
+    RenderOptions opts;
+    opts.width = 1920;
+    opts.height = 1080;
+    opts.raymarch_steps = 16;
+    opts.cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
+    opts.px_per_mm = static_cast<float>(opts.height) / diag;
+    for (const int vertices : { 1, 2, 4, 8, 12, 16, 24 }) {
+        opts.max_chunk_vertices = vertices;
+        const double ms = benchmark_scene_ms(path, eye, center, opts);
+        std::printf("gcode bench chunk scaling: %2d vertices/chunk: %7.2f ms (%.1f fps)\n", vertices, ms, 1000.0 / ms);
     }
 }
 

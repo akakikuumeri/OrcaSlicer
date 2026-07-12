@@ -16,12 +16,23 @@
 #include <string>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <limits>
 #include <numeric>
 #include <unordered_set>
 
 namespace libvgcode {
+
+#ifndef ENABLE_OPENGL_ES
+// Chunks are split into draws of this size when the desktop depth guard is
+// active. Chunks in a single draw do not benefit from ordering, so avoid the
+// rebuild-time sort entirely for the common single-draw case.
+// A dense 40 mm infill layer is typically about 2k chunks. Quarter-layer
+// buckets reject buried geometry before it enters the expensive SDF march,
+// while still amortizing the depth snapshot across dense infill.
+static constexpr size_t DEPTH_GUARD_BUCKET_SIZE = 512;
+#endif
 
 template<class T, class O = T>
 using IntegerOnly = std::enable_if_t<std::is_integral<T>::value, O>;
@@ -787,6 +798,8 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_segments_window_reflection_id      = glGetUniformLocation(m_segments_shader_id, "u_window_reflection");
     m_uni_segments_lod_min_bead_px_id         = glGetUniformLocation(m_segments_shader_id, "u_lod_min_bead_px");
     m_uni_segments_debug_chunk_tint_id        = glGetUniformLocation(m_segments_shader_id, "u_debug_chunk_tint");
+    m_uni_segments_profile_mode_id            = glGetUniformLocation(m_segments_shader_id, "u_profile_mode");
+    m_uni_segments_tight_proxy_id             = glGetUniformLocation(m_segments_shader_id, "u_tight_proxy");
     m_uni_segments_instance_offset_id         = glGetUniformLocation(m_segments_shader_id, "u_instance_offset");
     m_uni_segments_prev_depth_tex_id          = glGetUniformLocation(m_segments_shader_id, "prev_depth_tex");
     m_uni_segments_use_depth_guard_id         = glGetUniformLocation(m_segments_shader_id, "u_use_depth_guard");
@@ -930,6 +943,12 @@ void ViewerImpl::reset()
     delete_buffers(m_enabled_options_buf_id);
     delete_textures(m_chunk_desc_tex_id);
     delete_buffers(m_chunk_desc_buf_id);
+    delete_textures(m_tight_proxy_tex_id);
+    delete_buffers(m_tight_proxy_buf_id);
+    delete_textures(m_tight_proxy_desc_tex_id);
+    delete_buffers(m_tight_proxy_desc_buf_id);
+    m_tight_proxy_count = 0;
+    m_tight_proxy_bucket_offsets.clear();
     delete_textures(m_depth_guard_snapshot_tex_id);
     m_depth_guard_snapshot_w = 0;
     m_depth_guard_snapshot_h = 0;
@@ -1320,6 +1339,15 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
         glsafe(glGenTextures(1, &m_chunk_desc_tex_id));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_chunk_desc_tex_id));
 
+        glsafe(glGenBuffers(1, &m_tight_proxy_buf_id));
+        glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_tight_proxy_buf_id));
+        glsafe(glGenTextures(1, &m_tight_proxy_tex_id));
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_tight_proxy_tex_id));
+        glsafe(glGenBuffers(1, &m_tight_proxy_desc_buf_id));
+        glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_tight_proxy_desc_buf_id));
+        glsafe(glGenTextures(1, &m_tight_proxy_desc_tex_id));
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_tight_proxy_desc_tex_id));
+
         // create (but do not fill) enabled options buffer (data is set in update_enabled_entities())
         glsafe(glGenBuffers(1, &m_enabled_options_buf_id));
         glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_enabled_options_buf_id));
@@ -1541,9 +1569,24 @@ void ViewerImpl::update_enabled_entities()
     auto emit_chunk = [&](uint32_t start, uint32_t count, uint32_t ext_bits, uint32_t color_vertex) {
         if (count < 2 || start + count > m_positions_cpu.size())
             return;
-        const uint32_t flags = color_vertex << 1u;
+        ChunkDesc desc = compute_desc(start, count, ext_bits & 7u, (ext_bits >> 3u) & 7u);
+        uint32_t flags = color_vertex << 1u;
+        const Vec3 a = pos3(start);
+        const Vec3 b = pos3(start + count - 1);
+        const Vec3 ab = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+        const float ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        bool straight = ab2 > 1e-6f;
+        const float max_deviation2 = 0.04f * desc.t[0][3] * desc.t[0][3];
+        for (uint32_t i = start + 1; straight && i + 1 < start + count; ++i) {
+            const Vec3 p = pos3(i);
+            const float t = ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1] + (p[2] - a[2]) * ab[2]) / ab2;
+            const Vec3 q = { a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2] };
+            straight = dist2(p, q) <= max_deviation2;
+        }
+        if (straight)
+            flags |= 0x80000000u;
         enabled_chunks.push_back({ start, count, ext_bits, flags });
-        chunk_descs.push_back(compute_desc(start, count, ext_bits & 7u, (ext_bits >> 3u) & 7u));
+        chunk_descs.push_back(desc);
     };
 
     // Collect drawable edge starts using the same rules as the legacy per-segment path.
@@ -1706,13 +1749,12 @@ void ViewerImpl::update_enabled_entities()
     }
 
 #ifndef ENABLE_OPENGL_ES
-    // Depth-guard (see render_segments): sort chunks top-down by their AABB's
-    // top Z so the draw can be split into nearest-first buckets. Purely a
-    // draw-order change — same chunks, same per-chunk data, so the resolved
-    // depth test still picks the same final surface at every pixel and the
-    // image cannot change; only which instance index a given chunk lands at
-    // does (this reorders the debug_chunk_tint striping pattern too).
-    {
+    // Depth-guard (see render_segments) needs top-down chunks only when more
+    // than one draw bucket will be submitted. Avoid an O(n log n) sort during
+    // every slider update for the common single-bucket case; it cannot affect
+    // rendering there because the guard is disabled and all chunks are drawn
+    // together.
+    if (enabled_chunks.size() > DEPTH_GUARD_BUCKET_SIZE) {
         std::vector<uint32_t> order(enabled_chunks.size());
         std::iota(order.begin(), order.end(), 0u);
         std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
@@ -1737,6 +1779,31 @@ void ViewerImpl::update_enabled_entities()
     m_texture_data.set_enabled_segments(enabled_segments_legacy);
     m_texture_data.set_enabled_options(enabled_options);
 #else
+    // Build a tight overlapping proxy stream. Each proxy covers one core edge
+    // plus its immediate neighbors, so its local SDF still owns the same
+    // smooth junction surface while its raster bounds follow the polyline.
+    std::vector<UVec4> tight_proxies;
+    std::vector<ChunkDesc> tight_proxy_descs;
+    m_tight_proxy_bucket_offsets.clear();
+    m_tight_proxy_bucket_offsets.push_back(0);
+    for (size_t chunk_id = 0; chunk_id < enabled_chunks.size(); ++chunk_id) {
+        const UVec4& chunk = enabled_chunks[chunk_id];
+        const uint32_t first_edge = chunk[0];
+        const uint32_t last_edge = chunk[0] + chunk[1] - 2;
+        for (uint32_t edge = first_edge; edge <= last_edge; ++edge) {
+            const uint32_t local_start = edge > first_edge ? edge - 1 : edge;
+            const uint32_t local_end = std::min(edge + 2, last_edge + 1);
+            const uint32_t local_count = local_end - local_start + 1;
+            tight_proxies.push_back({ local_start, local_count, 0u, chunk[3] });
+            tight_proxy_descs.push_back(compute_desc(local_start, local_count, 0u, 0u));
+        }
+        if ((chunk_id + 1) % DEPTH_GUARD_BUCKET_SIZE == 0)
+            m_tight_proxy_bucket_offsets.push_back(tight_proxies.size());
+    }
+    if (m_tight_proxy_bucket_offsets.back() != tight_proxies.size())
+        m_tight_proxy_bucket_offsets.push_back(tight_proxies.size());
+    m_tight_proxy_count = tight_proxies.size();
+
     m_enabled_segments_count = enabled_chunks.size();
     m_enabled_options_count  = enabled_options.size();
 
@@ -1765,6 +1832,16 @@ void ViewerImpl::update_enabled_entities()
     else
         glsafe(glBufferData(GL_TEXTURE_BUFFER, 0, nullptr, GL_STATIC_DRAW));
 
+    glsafe(glBindBuffer(GL_TEXTURE_BUFFER, 0));
+
+    glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_tight_proxy_buf_id));
+    glsafe(glBufferData(GL_TEXTURE_BUFFER, tight_proxies.size() * sizeof(UVec4),
+                        tight_proxies.empty() ? nullptr : tight_proxies.data(), GL_STATIC_DRAW));
+    glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_tight_proxy_desc_buf_id));
+    glsafe(glBufferData(GL_TEXTURE_BUFFER, tight_proxy_descs.size() * sizeof(ChunkDesc),
+                        tight_proxy_descs.empty() ? nullptr : tight_proxy_descs.data(), GL_STATIC_DRAW));
+    m_tight_proxy_tex_size = tight_proxies.size() * sizeof(UVec4);
+    m_tight_proxy_desc_tex_size = tight_proxy_descs.size() * sizeof(ChunkDesc);
     glsafe(glBindBuffer(GL_TEXTURE_BUFFER, 0));
 #endif // ENABLE_OPENGL_ES
 
@@ -1844,6 +1921,9 @@ void ViewerImpl::update_colors()
 
 void ViewerImpl::render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix)
 {
+    if (m_frame_profiling_enabled)
+        m_last_frame_profile = {};
+
     if (m_settings.update_view_full_range)
         update_view_full_range();
 
@@ -1856,7 +1936,14 @@ void ViewerImpl::render(const Mat4x4& view_matrix, const Mat4x4& projection_matr
     const Mat4x4 inv_view_matrix = inverse(view_matrix);
     const Vec3 camera_position = { inv_view_matrix[12], inv_view_matrix[13], inv_view_matrix[14] };
     render_segments(view_matrix, projection_matrix, camera_position);
+
+    const auto options_begin = std::chrono::steady_clock::now();
     render_options(view_matrix, projection_matrix);
+    if (m_frame_profiling_enabled) {
+        glsafe(glFinish());
+        m_last_frame_profile.options_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - options_begin).count();
+    }
 
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     if (m_settings.options_visibility[size_t(EOptionType::ToolMarker)])
@@ -2518,6 +2605,7 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
 #endif // ENABLE_OPENGL_ES
         return;
 
+    const auto setup_begin = std::chrono::steady_clock::now();
     int curr_active_texture = 0;
     glsafe(glGetIntegerv(GL_ACTIVE_TEXTURE, &curr_active_texture));
     int curr_shader;
@@ -2560,6 +2648,10 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         glsafe(glUniform1f(m_uni_segments_lod_min_bead_px_id, er.lod_min_bead_px));
     if (m_uni_segments_debug_chunk_tint_id != -1)
         glsafe(glUniform1f(m_uni_segments_debug_chunk_tint_id, er.debug_chunk_tint ? 1.0f : 0.0f));
+    if (m_uni_segments_profile_mode_id != -1)
+        glsafe(glUniform1i(m_uni_segments_profile_mode_id, m_fragment_profile_mode));
+    if (m_uni_segments_tight_proxy_id != -1)
+        glsafe(glUniform1i(m_uni_segments_tight_proxy_id, er.tight_proxy ? 1 : 0));
     if (m_uni_segments_px_per_mm_id != -1)
         glsafe(glUniform1f(m_uni_segments_px_per_mm_id, m_screen_px_per_mm));
     glsafe(glUniform3fv(m_uni_segments_fs_camera_position_id, 1, camera_position.data()));
@@ -2609,12 +2701,15 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glActiveTexture(GL_TEXTURE2));
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_colors_tex_id));
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32F, m_colors_buf_id));
+    // The overlapping edge stream remains available for diagnostics, but the
+    // production tight proxy is one oriented box per straight chunk.
+    const bool use_tight_proxy = false;
     glsafe(glActiveTexture(GL_TEXTURE3));
-    glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_enabled_segments_tex_id));
-    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, m_enabled_segments_buf_id));
+    glsafe(glBindTexture(GL_TEXTURE_BUFFER, use_tight_proxy ? m_tight_proxy_tex_id : m_enabled_segments_tex_id));
+    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, use_tight_proxy ? m_tight_proxy_buf_id : m_enabled_segments_buf_id));
     glsafe(glActiveTexture(GL_TEXTURE4));
-    glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_chunk_desc_tex_id));
-    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, m_chunk_desc_buf_id));
+    glsafe(glBindTexture(GL_TEXTURE_BUFFER, use_tight_proxy ? m_tight_proxy_desc_tex_id : m_chunk_desc_tex_id));
+    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, use_tight_proxy ? m_tight_proxy_desc_buf_id : m_chunk_desc_buf_id));
 
     // Depth-guard: chunks are sorted top-down (update_enabled_entities), so
     // draw them in fixed-size buckets, nearest-first. From the 2nd bucket on,
@@ -2623,15 +2718,15 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     // paying for the raymarch (see NOTES.md "Performance"). Single-bucket
     // scenes (most of the test suite) take the exact same path as before,
     // with the guard uniform simply left off.
-    static constexpr size_t DEPTH_GUARD_BUCKET_SIZE = 8192;
-
     int curr_bound_tex5 = 0;
     glsafe(glActiveTexture(GL_TEXTURE5));
     glsafe(glGetIntegerv(GL_TEXTURE_BINDING_2D, &curr_bound_tex5));
 
     GLint viewport[4] = { 0, 0, 0, 0 };
     glsafe(glGetIntegerv(GL_VIEWPORT, viewport));
-    const bool multi_bucket = m_enabled_segments_count > DEPTH_GUARD_BUCKET_SIZE;
+    const size_t bucket_count = use_tight_proxy ? m_tight_proxy_bucket_offsets.size() - 1 :
+        (m_enabled_segments_count + DEPTH_GUARD_BUCKET_SIZE - 1) / DEPTH_GUARD_BUCKET_SIZE;
+    const bool multi_bucket = bucket_count > 1;
     if (multi_bucket && (m_depth_guard_snapshot_tex_id == 0 ||
         m_depth_guard_snapshot_w != viewport[2] || m_depth_guard_snapshot_h != viewport[3])) {
         delete_textures(m_depth_guard_snapshot_tex_id);
@@ -2651,19 +2746,45 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     if (m_uni_segments_viewport_origin_id != -1)
         glsafe(glUniform2i(m_uni_segments_viewport_origin_id, viewport[0], viewport[1]));
 
-    for (size_t offset = 0; offset < m_enabled_segments_count; offset += DEPTH_GUARD_BUCKET_SIZE) {
-        const size_t count = std::min(DEPTH_GUARD_BUCKET_SIZE, m_enabled_segments_count - offset);
-        const bool use_guard = multi_bucket && offset > 0;
+    if (m_frame_profiling_enabled) {
+        glsafe(glFinish());
+        m_last_frame_profile.segment_setup_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - setup_begin).count();
+    }
+
+    for (size_t bucket = 0; bucket < bucket_count; ++bucket) {
+        const size_t offset = use_tight_proxy ? m_tight_proxy_bucket_offsets[bucket] : bucket * DEPTH_GUARD_BUCKET_SIZE;
+        const size_t end = use_tight_proxy ? m_tight_proxy_bucket_offsets[bucket + 1] :
+            std::min(offset + DEPTH_GUARD_BUCKET_SIZE, m_enabled_segments_count);
+        const size_t count = end - offset;
+        const bool use_guard = bucket > 0;
         if (use_guard) {
+            const auto copy_begin = std::chrono::steady_clock::now();
             glsafe(glActiveTexture(GL_TEXTURE5));
             glsafe(glBindTexture(GL_TEXTURE_2D, m_depth_guard_snapshot_tex_id));
             glsafe(glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport[0], viewport[1], viewport[2], viewport[3]));
+            if (m_frame_profiling_enabled) {
+                glsafe(glFinish());
+                m_last_frame_profile.depth_snapshot_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - copy_begin).count();
+            }
         }
         if (m_uni_segments_use_depth_guard_id != -1)
             glsafe(glUniform1f(m_uni_segments_use_depth_guard_id, use_guard ? 1.0f : 0.0f));
         if (m_uni_segments_instance_offset_id != -1)
             glsafe(glUniform1i(m_uni_segments_instance_offset_id, static_cast<int>(offset)));
+        const auto draw_begin = std::chrono::steady_clock::now();
         m_segment_template.render(count);
+        if (m_frame_profiling_enabled) {
+            glsafe(glFinish());
+            const double draw_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - draw_begin).count();
+            if (bucket == 0)
+                m_last_frame_profile.nearest_bucket_ms += draw_ms;
+            else
+                m_last_frame_profile.guarded_buckets_ms += draw_ms;
+            ++m_last_frame_profile.bucket_count;
+        }
     }
 #endif // ENABLE_OPENGL_ES
 

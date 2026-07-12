@@ -71,6 +71,9 @@ public:
     // Render the toolpaths
     //
     void render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
+    void set_frame_profiling_enabled(bool enabled) { m_frame_profiling_enabled = enabled; }
+    const FrameRenderProfile& get_last_frame_profile() const { return m_last_frame_profile; }
+    void set_fragment_profile_mode(int mode) { m_fragment_profile_mode = mode < 0 ? 0 : (mode > 3 ? 3 : mode); }
 
     EViewType get_view_type() const { return m_settings.view_type; }
     void set_view_type(EViewType type);
@@ -355,6 +358,8 @@ private:
     int m_uni_segments_window_reflection_id{ -1 };
     int m_uni_segments_lod_min_bead_px_id{ -1 };
     int m_uni_segments_debug_chunk_tint_id{ -1 };
+    int m_uni_segments_profile_mode_id{ -1 };
+    int m_uni_segments_tight_proxy_id{ -1 };
     int m_uni_segments_px_per_mm_id{ -1 };
     int m_uni_segments_instance_offset_id{ -1 };
     int m_uni_segments_prev_depth_tex_id{ -1 };
@@ -497,6 +502,15 @@ private:
     //
     unsigned int m_chunk_desc_buf_id{ 0 };
     unsigned int m_chunk_desc_tex_id{ 0 };
+    // Tight overlapping 2-4 edge proxy stream, used when requested by
+    // ExtrusionRenderSettings::tight_proxy. It reuses the segment shader's
+    // chunk-index/descriptor layout, but has many small local SDF unions.
+    unsigned int m_tight_proxy_buf_id{ 0 };
+    unsigned int m_tight_proxy_tex_id{ 0 };
+    unsigned int m_tight_proxy_desc_buf_id{ 0 };
+    unsigned int m_tight_proxy_desc_tex_id{ 0 };
+    size_t m_tight_proxy_count{ 0 };
+    std::vector<size_t> m_tight_proxy_bucket_offsets;
     //
     // Depth-guard: enabled chunks are sorted top-down (by AABB top Z) in
     // update_enabled_entities so render_segments can draw them in fixed-size
@@ -523,7 +537,13 @@ private:
     size_t m_enabled_segments_tex_size{ 0 };
     size_t m_enabled_options_tex_size{ 0 };
     size_t m_chunk_desc_tex_size{ 0 };
+    size_t m_tight_proxy_tex_size{ 0 };
+    size_t m_tight_proxy_desc_tex_size{ 0 };
 #endif // ENABLE_OPENGL_ES
+
+    bool m_frame_profiling_enabled{ false };
+    int m_fragment_profile_mode{ 0 };
+    FrameRenderProfile m_last_frame_profile;
 
     void update_view_full_range();
     void update_color_ranges();

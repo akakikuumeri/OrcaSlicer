@@ -23,6 +23,10 @@ int main(int argc, char* argv[])
         float gcode_bench_half_h = 3.f;
         float gcode_bench_offset_x = 0.f;
         float gcode_bench_offset_y = 0.f;
+        bool gcode_bench_layer_scaling = false;
+        int gcode_bench_profile_mode = 0;
+        bool gcode_bench_chunk_scaling = false;
+        bool gcode_bench_tight_proxy = false;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -38,6 +42,14 @@ int main(int argc, char* argv[])
                 gcode_bench_offset_x = std::stof(argv[++i]);
                 gcode_bench_offset_y = std::stof(argv[++i]);
             }
+            else if (arg == "--gcode-bench-layer-scaling")
+                gcode_bench_layer_scaling = true;
+            else if (arg == "--gcode-bench-profile-mode" && i + 1 < argc)
+                gcode_bench_profile_mode = std::stoi(argv[++i]);
+            else if (arg == "--gcode-bench-chunk-scaling")
+                gcode_bench_chunk_scaling = true;
+            else if (arg == "--gcode-bench-tight-proxy")
+                gcode_bench_tight_proxy = true;
             else if (arg == "--gcode" && i + 1 < argc)
                 gcode_in = argv[++i];
             else if (arg == "--gcode-out" && i + 1 < argc)
@@ -65,7 +77,13 @@ int main(int argc, char* argv[])
             return 0;
         }
         if (!gcode_bench.empty()) {
-            extrusion_preview::run_gcode_benchmark(gcode_bench, gcode_bench_half_h, gcode_bench_offset_x, gcode_bench_offset_y);
+            if (gcode_bench_chunk_scaling) {
+                extrusion_preview::run_gcode_chunk_scaling(gcode_bench);
+                return 0;
+            }
+            extrusion_preview::run_gcode_benchmark(gcode_bench, gcode_bench_half_h, gcode_bench_offset_x,
+                                                   gcode_bench_offset_y, gcode_bench_layer_scaling, gcode_bench_profile_mode,
+                                                   24, gcode_bench_tight_proxy);
             return 0;
         }
 
