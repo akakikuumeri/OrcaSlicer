@@ -13,6 +13,9 @@ if (WIN32)
     )
 endif()
 target_include_directories(extrusion_preview_render PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(extrusion_preview_render PRIVATE
+    VGCODE_BENCHY_GCODE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/3DBenchy_PETG_52m30s_orca.gcode"
+)
 set_property(TARGET extrusion_preview_render PROPERTY FOLDER "tests")
 
 add_executable(${_TEST_NAME}_tests

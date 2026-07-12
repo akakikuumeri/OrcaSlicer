@@ -1779,9 +1779,8 @@ void ViewerImpl::update_enabled_entities()
     m_texture_data.set_enabled_segments(enabled_segments_legacy);
     m_texture_data.set_enabled_options(enabled_options);
 #else
-    // Build a tight overlapping proxy stream. Each proxy covers one core edge
-    // plus its immediate neighbors, so its local SDF still owns the same
-    // smooth junction surface while its raster bounds follow the polyline.
+    // Build one oriented proxy per core edge. The capsule end caps cover the
+    // joints, so each proxy follows exactly one extrusion segment (L + 2r).
     std::vector<UVec4> tight_proxies;
     std::vector<ChunkDesc> tight_proxy_descs;
     m_tight_proxy_bucket_offsets.clear();
@@ -1791,11 +1790,8 @@ void ViewerImpl::update_enabled_entities()
         const uint32_t first_edge = chunk[0];
         const uint32_t last_edge = chunk[0] + chunk[1] - 2;
         for (uint32_t edge = first_edge; edge <= last_edge; ++edge) {
-            const uint32_t local_start = edge > first_edge ? edge - 1 : edge;
-            const uint32_t local_end = std::min(edge + 2, last_edge + 1);
-            const uint32_t local_count = local_end - local_start + 1;
-            tight_proxies.push_back({ local_start, local_count, 0u, chunk[3] });
-            tight_proxy_descs.push_back(compute_desc(local_start, local_count, 0u, 0u));
+            tight_proxies.push_back({ edge, 2u, 0u, chunk[3] | 0x80000000u });
+            tight_proxy_descs.push_back(compute_desc(edge, 2u, 0u, 0u));
         }
         if ((chunk_id + 1) % DEPTH_GUARD_BUCKET_SIZE == 0)
             m_tight_proxy_bucket_offsets.push_back(tight_proxies.size());
@@ -2701,9 +2697,7 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glActiveTexture(GL_TEXTURE2));
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_colors_tex_id));
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32F, m_colors_buf_id));
-    // The overlapping edge stream remains available for diagnostics, but the
-    // production tight proxy is one oriented box per straight chunk.
-    const bool use_tight_proxy = false;
+    const bool use_tight_proxy = er.tight_proxy && m_tight_proxy_count > 0;
     glsafe(glActiveTexture(GL_TEXTURE3));
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, use_tight_proxy ? m_tight_proxy_tex_id : m_enabled_segments_tex_id));
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, use_tight_proxy ? m_tight_proxy_buf_id : m_enabled_segments_buf_id));
