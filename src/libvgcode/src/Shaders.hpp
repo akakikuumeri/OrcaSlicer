@@ -656,7 +656,7 @@ static const char* Options_Vertex_Shader =
 "uniform samplerBuffer height_width_angle_tex;\n"
 "uniform samplerBuffer color_tex;\n"
 "uniform usamplerBuffer segment_index_tex;\n"
-// ORCA: 0 = diamond markers scaled by line height/width; 1 = absolute-mm retract meshes
+// 0 = diamond markers scaled by line height/width; 1 = layered retract meshes
 "uniform int marker_absolute_mm;\n"
 "uniform float marker_size_factor;\n"
 "in vec3 in_position;\n"
@@ -689,7 +689,9 @@ static const char* Options_Vertex_Shader =
 "  if (marker_absolute_mm != 0) {\n"
 "    float layer_h = max(height_width.x, 0.05);\n"
 "    float s = max(marker_size_factor, 0.001);\n"
-"    float r_scale = layer_h * s;\n"
+"    vec2 preceding_height_width = id > 0 ? texelFetch(height_width_angle_tex, id - 1).xy : height_width;\n"
+"    float preceding_width = preceding_height_width.y > 0.001 ? preceding_height_width.y : height_width.y;\n"
+"    float r_scale = 1.10 * max(preceding_width, 0.05) * s;\n"
 "    world_pos = vec3(r_scale * in_position.x, r_scale * in_position.y, layer_h * in_position.z) + offset;\n"
 "    world_n = normalize(vec3(in_normal.x / r_scale, in_normal.y / r_scale, in_normal.z / layer_h));\n"
 "  } else {\n"

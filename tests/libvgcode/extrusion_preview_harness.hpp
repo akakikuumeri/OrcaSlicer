@@ -15,6 +15,7 @@
 #include <csetjmp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -338,6 +339,8 @@ struct RenderOptions
     float ortho_half_h       = 10.f; // world mm of half the viewport height (ortho only)
     libvgcode::EExtrusionCrossSection cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
     bool  debug_chunk_tint   = false;
+    bool  show_retractions   = false;
+    bool  show_extrusions    = true;
     // Zero means all layers. Otherwise render this contiguous range, as the
     // preview layer slider does. Keeping this in the common render path makes
     // production G-code scenes exercise the same visibility code as the app.
@@ -375,6 +378,10 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
 
     libvgcode::GCodeInputData data = path_data;
     viewer.load(std::move(data));
+    if (opts.show_retractions && !viewer.is_option_visible(libvgcode::EOptionType::Retractions))
+        viewer.toggle_option_visibility(libvgcode::EOptionType::Retractions);
+    if (!opts.show_extrusions && viewer.is_extrusion_role_visible(libvgcode::EGCodeExtrusionRole::ExternalPerimeter))
+        viewer.toggle_extrusion_role_visibility(libvgcode::EGCodeExtrusionRole::ExternalPerimeter);
     if (opts.visible_layer_count != 0) {
         const size_t layers = viewer.get_layers_count();
         if (layers == 0)
@@ -442,6 +449,60 @@ inline void render_preview_png(const std::filesystem::path& output_path,
     const std::vector<uint8_t> pixels = render_preview_rgba(path_data, eye, center, opts);
     if (!write_png_rgba(output_path, opts.width, opts.height, pixels))
         throw std::runtime_error("failed to write png: " + output_path.string());
+}
+
+inline libvgcode::GCodeInputData make_retract_marker_path()
+{
+    libvgcode::GCodeInputData data;
+    libvgcode::PathVertex retract = extrude_vertex({ 0.f, 0.f, 0.f });
+    retract.type = libvgcode::EMoveType::Retract;
+    // Two adjacent options keep the first retract inside the renderer's
+    // half-open visible range, just as real G-code supplies a following move.
+    const libvgcode::PathVertex trailing_retract = retract;
+    data.vertices = {
+        extrude_vertex({ -3.f, 0.f, 0.f }),
+        extrude_vertex({ 0.f, 0.f, 0.f }),
+        retract,
+        trailing_retract,
+    };
+    return data;
+}
+
+inline void render_retract_marker_preview(const std::filesystem::path& output_path,
+                                          int width = 1280, int height = 960)
+{
+    const libvgcode::GCodeInputData path = make_retract_marker_path();
+    const libvgcode::Vec3 center = { 0.f, 0.f, 0.05f };
+    const libvgcode::Vec3 eye = { 1.1f, -2.4f, 1.35f };
+    RenderOptions opts;
+    opts.width = width;
+    opts.height = height;
+    opts.show_retractions = true;
+    render_preview_png(output_path, path, eye, center, opts);
+}
+
+inline void verify_retract_marker_visibility()
+{
+    const libvgcode::GCodeInputData path = make_retract_marker_path();
+    const libvgcode::Vec3 center = { 0.f, 0.f, 0.05f };
+    const libvgcode::Vec3 eye = { 1.1f, -2.4f, 1.35f };
+    RenderOptions opts;
+    opts.width = 640;
+    opts.height = 480;
+    opts.show_retractions = true;
+    opts.show_extrusions = false;
+    const std::vector<uint8_t> image = render_preview_rgba(path, eye, center, opts);
+
+    size_t visible_pixels = 0;
+    constexpr std::array<uint8_t, 3> clear_color = { 46, 46, 51 };
+    for (size_t i = 0; i < image.size(); i += 4) {
+        const bool differs_from_clear = std::abs(int(image[i]) - int(clear_color[0])) > 8 ||
+                                        std::abs(int(image[i + 1]) - int(clear_color[1])) > 8 ||
+                                        std::abs(int(image[i + 2]) - int(clear_color[2])) > 8;
+        visible_pixels += differs_from_clear ? 1 : 0;
+    }
+    if (visible_pixels < 400)
+        throw std::runtime_error("retract marker did not produce visible outward-facing geometry");
 }
 
 struct ImageDifference

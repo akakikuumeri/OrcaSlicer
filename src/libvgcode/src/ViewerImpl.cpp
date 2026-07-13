@@ -1160,12 +1160,13 @@ static void extract_pos_and_or_hwa(const std::vector<PathVertex>& vertices, floa
                 width = v.width;
             }
             
-            // ORCA: Set bias for wipes and options to avoid z-fighting
+            // Wipes are coplanar overlays, so retain their small camera-space
+            // bias. Retract options are closed 3D meshes: a bias would pull
+            // their whole volume in front of the associated extrusion instead
+            // of allowing the normal depth test to resolve their intersection.
             float bias = 0.0f;
             if (v.is_wipe())
                 bias = 0.05f;
-            else if (v.is_option())
-                bias = 0.1f;
 
             float joint_angle = 0.0f;
             if (prev_line_valid && this_line_valid) {
@@ -2131,7 +2132,7 @@ void ViewerImpl::set_retract_marker_settings(const RetractMarkerSettings& settin
 {
     m_settings.retract_marker = settings;
     m_settings.retract_marker.size_factor = std::clamp(m_settings.retract_marker.size_factor, 0.25f, 8.0f);
-    m_settings.retract_marker.style = ERetractMarkerStyle::RadishDrop;
+    m_settings.retract_marker.style = ERetractMarkerStyle::LayeredDrop;
 }
 
 void ViewerImpl::set_view_visible_range(Interval::value_type min, Interval::value_type max)
@@ -2831,6 +2832,8 @@ void ViewerImpl::render_options(const Mat4x4& view_matrix, const Mat4x4& project
     int curr_shader;
     glsafe(glGetIntegerv(GL_CURRENT_PROGRAM, &curr_shader));
     const bool curr_cull_face = glIsEnabled(GL_CULL_FACE);
+    GLint curr_cull_face_mode = GL_BACK;
+    glsafe(glGetIntegerv(GL_CULL_FACE_MODE, &curr_cull_face_mode));
     glcheck();
 
     glsafe(glUseProgram(m_options_shader_id));
@@ -2845,6 +2848,9 @@ void ViewerImpl::render_options(const Mat4x4& view_matrix, const Mat4x4& project
     glsafe(glUniformMatrix4fv(m_uni_options_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
 
     glsafe(glEnable(GL_CULL_FACE));
+    // RetractOptionTemplate is authored counter-clockwise when viewed from
+    // outside. Do not inherit a front-culling mode from a previous draw.
+    glsafe(glCullFace(GL_BACK));
 
 #ifdef ENABLE_OPENGL_ES
     int curr_bound_texture = 0;
@@ -2887,6 +2893,7 @@ void ViewerImpl::render_options(const Mat4x4& view_matrix, const Mat4x4& project
     m_retract_option_template.render(m_settings.retract_marker.style, m_enabled_options_count);
 #endif // ENABLE_OPENGL_ES
 
+    glsafe(glCullFace(curr_cull_face_mode));
     if (!curr_cull_face)
         glsafe(glDisable(GL_CULL_FACE));
 

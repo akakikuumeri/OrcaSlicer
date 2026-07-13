@@ -36,8 +36,9 @@ Build only the target being changed, then run the bundled real-G-code scene:
 ```powershell
 .\scripts\build_windows_target.cmd renderer
 & .\build\tests\libvgcode\Release\extrusion_preview_render.exe --benchy-scenes .\build\tests\libvgcode\benchy-scenes
+& .\build\tests\libvgcode\Release\extrusion_preview_render.exe --retract-marker-scene .\build\tests\libvgcode\retract-marker-scene.png
 & .\build\tests\libvgcode\Release\extrusion_preview_render.exe --tight-proxy-equivalence
-ctest --test-dir build -C Release -R "extrusion_preview_(benchy_scenes|tight_proxy_equivalence)" --output-on-failure
+ctest --test-dir build -C Release -R "extrusion_preview_(benchy_scenes|retract_marker_scene|tight_proxy_equivalence)" --output-on-failure
 ```
 
 `--benchy-scenes` writes four production 3DBenchy views (1, 24, 96, and all
@@ -45,8 +46,10 @@ visible layers) into the output directory. They use `libvgcode`'s application
 defaults, including the enabled tight proxies; provide their absolute paths to
 the user for visual review. `--tight-proxy-equivalence` verifies that the
 tight edge boxes preserve the parent extrusion SDF rather than drawing visible
-per-edge caps. The harness validates the preview renderer, not the surrounding
-GUI chrome, bed, or sidebar.
+per-edge caps. `--retract-marker-scene` writes the layered retract-drop marker
+next to a known-width extrusion and verifies that its outward-facing geometry
+survives culling. The harness validates the preview renderer, not the
+surrounding GUI chrome, bed, or sidebar.
 
 To build and launch the app after renderer changes:
 

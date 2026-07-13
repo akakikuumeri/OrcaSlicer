@@ -37,6 +37,14 @@ set_tests_properties(extrusion_preview_tight_proxy_equivalence PROPERTIES
     TIMEOUT 60
 )
 
+add_test(NAME extrusion_preview_retract_marker_scene
+    COMMAND $<TARGET_FILE:extrusion_preview_render> --retract-marker-scene "${CMAKE_CURRENT_BINARY_DIR}/retract-marker-scene.png"
+)
+set_tests_properties(extrusion_preview_retract_marker_scene PROPERTIES
+    LABELS "libvgcode;render"
+    TIMEOUT 60
+)
+
 add_executable(${_TEST_NAME}_tests
     ${_TEST_NAME}_tests.cpp
 )

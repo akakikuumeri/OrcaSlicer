@@ -129,17 +129,18 @@ struct FrameRenderProfile
 //
 // Option marker shape (preview) — applies to all legend markers
 // (retract, unretract, seam, tool change, etc.).
-// RadishDrop = squished Hershey's-drop / onion bulb on the layer (z=0..1) plus thin
-// antenna to z≈2 (one layer tall). Z/XY scale with layer height in the options shader.
+// LayeredDrop = a broad cabochon, a smaller embedded tier, and a pointed top drop.
+// Its base is 10% wider than the preceding extrusion at the default size. Z/XY
+// scale from the local layer height and preceding line width in the options shader.
 //
 enum class ERetractMarkerStyle : uint8_t
 {
-    RadishDrop = 0,
+    LayeredDrop = 0,
 };
 
 struct RetractMarkerSettings
 {
-    ERetractMarkerStyle style{ ERetractMarkerStyle::RadishDrop };
+    ERetractMarkerStyle style{ ERetractMarkerStyle::LayeredDrop };
     float size_factor{ 1.0f };
 };
 

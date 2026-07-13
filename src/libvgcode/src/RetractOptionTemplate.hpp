@@ -12,7 +12,7 @@
 
 namespace libvgcode {
 
-// Instanced retract markers authored in millimeters (absolute world scale).
+// Instanced option marker authored in normalized layered-drop units.
 class RetractOptionTemplate
 {
 public:
@@ -38,7 +38,7 @@ private:
         size_t indices_count{ 0 };
     };
 
-    Mesh m_radish_drop;
+    Mesh m_layered_drop;
     size_t m_size_in_bytes_gpu{ 0 };
 
     static void upload_mesh(Mesh& mesh, const std::vector<float>& vertices, const std::vector<uint16_t>& indices, size_t& gpu_bytes);

@@ -14,13 +14,11 @@ namespace libvgcode {
 
 namespace {
 
-// Surface of revolution around Z. Profile in layer-height units:
-//   z = 0        layer bottom (bulb root)
-//   z ≈ 1        bulb top (near layer top)
-//   z ≈ 2        antenna tip (~one layer above)
-// Shader scales XY by layer_h * size_factor and Z by layer_h.
-void append_lathe_profile(const std::vector<std::pair<float, float>>& zr, float squash_y,
-                          uint16_t sectors, std::vector<float>& vertices, std::vector<uint16_t>& indices)
+// Surface of revolution around Z. Profiles are authored in normalized marker
+// units: the shader makes the widest base exactly 110% of the preceding
+// extrusion width, while Z remains expressed in layer heights.
+void append_lathe_profile(const std::vector<std::pair<float, float>>& zr, uint16_t sectors,
+                          std::vector<float>& vertices, std::vector<uint16_t>& indices)
 {
     if (zr.size() < 2)
         return;
@@ -37,9 +35,11 @@ void append_lathe_profile(const std::vector<std::pair<float, float>>& zr, float 
             const float a = sector_step * float(j);
             const float ca = std::cos(a);
             const float sa = std::sin(a);
-            const Vec3 pos = { r * ca, squash_y * r * sa, z };
+            const Vec3 pos = { r * ca, r * sa, z };
 
-            // Approximate outward normal from profile slope (dr/dz).
+            // Outward normal from the profile slope (dr/dz). The previous
+            // normal used r * dr/dz, which made the domes appear inside-out
+            // under directional lighting.
             float drdz = 0.0f;
             if (ri == 0)
                 drdz = (zr[1].second - zr[0].second) / std::max(zr[1].first - zr[0].first, 1.0e-4f);
@@ -51,13 +51,14 @@ void append_lathe_profile(const std::vector<std::pair<float, float>>& zr, float 
                 drdz = (zr[ri + 1].second - zr[ri - 1].second) / std::max(dz1, 1.0e-4f);
             }
 
-            // Normal of meridian curve (r,z): (-dr/dz, 1) rotated around Z.
-            Vec3 norm = { ca, squash_y * sa, -drdz * r };
+            Vec3 norm = { ca, sa, -drdz };
+            if (r < 1.0e-4f)
+                norm = { 0.0f, 0.0f, ri + 1 == rings ? 1.0f : -1.0f };
             const float nlen = length(norm);
             if (nlen > 1.0e-6f)
                 norm = { norm[0] / nlen, norm[1] / nlen, norm[2] / nlen };
             else
-                norm = { ca, squash_y * sa, 0.0f };
+                norm = { ca, sa, 0.0f };
 
             add_vertex(pos, norm, vertices);
         }
@@ -67,36 +68,48 @@ void append_lathe_profile(const std::vector<std::pair<float, float>>& zr, float 
         uint16_t k1 = base + ri * (sectors + 1);
         uint16_t k2 = k1 + sectors + 1;
         for (uint16_t j = 0; j < sectors; ++j, ++k1, ++k2) {
-            add_triangle(k1, k2, static_cast<uint16_t>(k1 + 1), indices);
-            add_triangle(static_cast<uint16_t>(k1 + 1), k2, static_cast<uint16_t>(k2 + 1), indices);
+            // Counter-clockwise when viewed from the outside. The old order
+            // was inward, so GL back-face culling could leave only the
+            // incorrectly lit interior of the marker visible.
+            add_triangle(k1, static_cast<uint16_t>(k1 + 1), k2, indices);
+            add_triangle(static_cast<uint16_t>(k1 + 1), static_cast<uint16_t>(k2 + 1), k2, indices);
         }
     }
 }
 
-void build_radish_drop_mesh(std::vector<float>& vertices, std::vector<uint16_t>& indices)
+void build_layered_drop_mesh(std::vector<float>& vertices, std::vector<uint16_t>& indices)
 {
-    // Squished Hershey's-drop / radish / onion bulb + thin antenna.
-    // Radii are fractions of layer height; squash_y flattens the onion equator.
+    // Three continuously blended tiers: a broad cabochon foot, a smaller
+    // embedded cabochon, and a pointed top drop. The radius is never larger
+    // than 0.5, so the shader's 1.10 * extrusion-width scale makes the lowest
+    // tier 10% wider than the line immediately before the retract.
     static const std::vector<std::pair<float, float>> profile{
-        { 0.00f, 0.10f }, // flat root on layer bottom
-        { 0.06f, 0.28f },
-        { 0.14f, 0.48f },
-        { 0.24f, 0.58f }, // widest equator (squished onion)
-        { 0.36f, 0.54f },
-        { 0.50f, 0.46f },
-        { 0.64f, 0.36f },
-        { 0.78f, 0.26f },
-        { 0.90f, 0.18f },
-        { 0.98f, 0.14f }, // bulb top near layer top
-        { 1.04f, 0.11f }, // Hershey neck
-        { 1.10f, 0.07f }, // antenna base
-        { 1.35f, 0.045f },
-        { 1.60f, 0.030f },
-        { 1.85f, 0.018f },
-        { 2.00f, 0.012f }, // antenna tip (~1 layer above bulb)
+        { 0.00f, 0.16f }, // broad bottom cabochon, resting on the layer
+        { 0.05f, 0.34f },
+        { 0.13f, 0.48f },
+        { 0.22f, 0.50f }, // widest tier: 1.10 * the preceding extrusion width
+        { 0.34f, 0.47f },
+        { 0.47f, 0.39f },
+        { 0.58f, 0.33f },
+        { 0.64f, 0.30f },
+        // Each upper tier begins inside the radius of the lobe below it.
+        // This keeps the layers embedded rather than reading as Christmas-tree
+        // shelves when viewed side-on.
+        { 0.67f, 0.31f }, // smaller cabochon emerges from the first tier
+        { 0.74f, 0.36f },
+        { 0.85f, 0.34f },
+        { 0.96f, 0.29f },
+        { 1.06f, 0.25f },
+        { 1.10f, 0.24f },
+        { 1.12f, 0.19f }, // top droplet / Hanoi-tower tier
+        { 1.20f, 0.23f },
+        { 1.32f, 0.19f },
+        { 1.46f, 0.11f },
+        { 1.60f, 0.04f },
+        { 1.70f, 0.00f }, // pointed tip
     };
 
-    append_lathe_profile(profile, 0.80f, 22, vertices, indices);
+    append_lathe_profile(profile, 28, vertices, indices);
 }
 
 } // namespace
@@ -173,18 +186,18 @@ void RetractOptionTemplate::draw_mesh(const Mesh& mesh, size_t count)
 
 void RetractOptionTemplate::init()
 {
-    if (m_radish_drop.vao_id != 0)
+    if (m_layered_drop.vao_id != 0)
         return;
 
     std::vector<float> vertices;
     std::vector<uint16_t> indices;
-    build_radish_drop_mesh(vertices, indices);
-    upload_mesh(m_radish_drop, vertices, indices, m_size_in_bytes_gpu);
+    build_layered_drop_mesh(vertices, indices);
+    upload_mesh(m_layered_drop, vertices, indices, m_size_in_bytes_gpu);
 }
 
 void RetractOptionTemplate::shutdown()
 {
-    destroy_mesh(m_radish_drop);
+    destroy_mesh(m_layered_drop);
     m_size_in_bytes_gpu = 0;
 }
 
@@ -192,7 +205,7 @@ void RetractOptionTemplate::render(ERetractMarkerStyle /*style*/, size_t count)
 {
     if (count == 0)
         return;
-    draw_mesh(m_radish_drop, count);
+    draw_mesh(m_layered_drop, count);
 }
 
 } // namespace libvgcode

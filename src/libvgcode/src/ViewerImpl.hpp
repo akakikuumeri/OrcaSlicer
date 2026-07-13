@@ -266,7 +266,7 @@ private:
     //
     SegmentTemplate m_segment_template;
     //
-    // The OpenGL element used to represent all option markers (radish drop)
+    // The OpenGL element used to represent all option markers (layered drop)
     //
     RetractOptionTemplate m_retract_option_template;
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS

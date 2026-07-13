@@ -19,6 +19,8 @@ int main(int argc, char* argv[])
         std::filesystem::path gcode_out = "extrusion_preview_gcode.png";
         bool bench = false;
         bool profile_extreme = false;
+        bool retract_marker_scene = false;
+        std::filesystem::path retract_marker_out = "extrusion_preview_retract_marker.png";
         bool tight_proxy_equivalence = false;
         bool benchy_scenes = false;
         std::filesystem::path benchy_scene_dir = "benchy-scenes";
@@ -37,6 +39,11 @@ int main(int argc, char* argv[])
                 bench = true;
             else if (arg == "--profile-extreme")
                 profile_extreme = true;
+            else if (arg == "--retract-marker-scene") {
+                retract_marker_scene = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-')
+                    retract_marker_out = argv[++i];
+            }
             else if (arg == "--tight-proxy-equivalence")
                 tight_proxy_equivalence = true;
             else if (arg == "--benchy" || arg == "--benchy-scenes") {
@@ -73,7 +80,7 @@ int main(int argc, char* argv[])
             else if (arg == "--out-lod" && i + 1 < argc)
                 out_lod = argv[++i];
             else if (arg == "--help" || arg == "-h") {
-                std::cout << "Usage: extrusion_preview_render [--benchy-scenes [output-dir]] [--tight-proxy-equivalence] [--gcode-bench path]"
+                std::cout << "Usage: extrusion_preview_render [--benchy-scenes [output-dir]] [--retract-marker-scene [output]] [--tight-proxy-equivalence] [--gcode-bench path]"
                              " [--out-l path] [--out-arc path] [--out-grazing path] [--out-lod path]\n";
                 return 0;
             }
@@ -85,6 +92,12 @@ int main(int argc, char* argv[])
         }
         if (profile_extreme) {
             extrusion_preview::run_profile_extreme();
+            return 0;
+        }
+        if (retract_marker_scene) {
+            extrusion_preview::verify_retract_marker_visibility();
+            extrusion_preview::render_retract_marker_preview(retract_marker_out);
+            std::cout << "Wrote " << retract_marker_out << '\n';
             return 0;
         }
         if (tight_proxy_equivalence) {
