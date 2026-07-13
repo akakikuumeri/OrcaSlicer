@@ -32,6 +32,8 @@ if /I "%~1"=="renderer" (
 )
 if /I "%~1"=="app" (
     call :build "build\src\OrcaSlicer.vcxproj"
+    if errorlevel 1 exit /b 1
+    call :build "build\src\OrcaSlicer_app_gui.vcxproj"
     exit /b
 )
 

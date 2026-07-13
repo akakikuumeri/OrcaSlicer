@@ -52,6 +52,10 @@ To build and launch the app after renderer changes:
 & .\build\src\Release\orca-slicer.exe
 ```
 
+`app` rebuilds both `OrcaSlicer.dll` and its `orca-slicer.exe` launcher as a
+matched pair. Never build only `OrcaSlicer.vcxproj`: an old launcher can load a
+new DLL and fail at startup with an unhandled software exception.
+
 The build helper starts the Visual Studio x64 toolchain and collapses the
 duplicate `Path`/`PATH` entries that otherwise make MSBuild fail with
 `MSB6001`. If it fails, do not retry with CMake, reconfigure, copy build
