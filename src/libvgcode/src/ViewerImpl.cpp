@@ -303,6 +303,14 @@ static void delete_buffers(unsigned int& id)
     }
 }
 
+static void delete_framebuffers(unsigned int& id)
+{
+    if (id != 0) {
+        glsafe(glDeleteFramebuffers(1, &id));
+        id = 0;
+    }
+}
+
 static const std::array<Color, size_t(EGCodeExtrusionRole::COUNT)> DEFAULT_EXTRUSION_ROLES_COLORS = { {
     { 230, 179, 179 }, // None
     { 255, 230,  77 }, // Perimeter
@@ -778,6 +786,14 @@ void ViewerImpl::init(const std::string& opengl_context_version)
 #else
     m_segments_shader_id = init_shader("segments", Segments_Vertex_Shader, Segments_Fragment_Shader);
     m_inner_core_depth_shader_id = init_shader("inner_core_depth", InnerCoreDepth_Vertex_Shader, DepthOnly_Fragment_Shader);
+    m_fast_preview_shader_id = init_shader("fast_preview", FastPreview_Vertex_Shader, FastPreview_Fragment_Shader);
+    m_vanilla_tube_shader_id = init_shader("vanilla_tube", VanillaTube_Vertex_Shader, VanillaTube_Fragment_Shader);
+    m_wireframe_conservative_shader_id = init_shader("proxy_wireframe_conservative",
+        InnerCoreDepth_Vertex_Shader, ProxyWireframe_Fragment_Shader);
+    m_wireframe_bounding_shader_id = init_shader("proxy_wireframe_bounding",
+        Segments_Vertex_Shader, ProxyWireframe_Fragment_Shader);
+    m_wireframe_vanilla_shader_id = init_shader("proxy_wireframe_vanilla",
+        FastPreview_Vertex_Shader, ProxyWireframe_Fragment_Shader);
 #endif // ENABLE_OPENGL_ES
 
     m_uni_segments_view_matrix_id            = glGetUniformLocation(m_segments_shader_id, "view_matrix");
@@ -845,6 +861,86 @@ void ViewerImpl::init(const std::string& opengl_context_version)
            m_uni_inner_core_depth_height_width_angle_tex_id != -1 &&
            m_uni_inner_core_depth_segment_index_tex_id != -1 &&
            m_uni_inner_core_depth_instance_offset_id != -1);
+
+    m_uni_fast_preview_view_matrix_id = glGetUniformLocation(m_fast_preview_shader_id, "view_matrix");
+    m_uni_fast_preview_projection_matrix_id = glGetUniformLocation(m_fast_preview_shader_id, "projection_matrix");
+    m_uni_fast_preview_positions_tex_id = glGetUniformLocation(m_fast_preview_shader_id, "position_tex");
+    m_uni_fast_preview_height_width_angle_tex_id = glGetUniformLocation(m_fast_preview_shader_id, "height_width_angle_tex");
+    m_uni_fast_preview_color_tex_id = glGetUniformLocation(m_fast_preview_shader_id, "color_tex");
+    m_uni_fast_preview_segment_index_tex_id = glGetUniformLocation(m_fast_preview_shader_id, "chunk_index_tex");
+    m_uni_fast_preview_instance_offset_id = glGetUniformLocation(m_fast_preview_shader_id, "u_instance_offset");
+    m_uni_fast_preview_camera_position_id = glGetUniformLocation(m_fast_preview_shader_id, "u_camera_position");
+    m_uni_fast_preview_ambient_id = glGetUniformLocation(m_fast_preview_shader_id, "u_ambient");
+    m_uni_fast_preview_diffuse_id = glGetUniformLocation(m_fast_preview_shader_id, "u_diffuse");
+    m_uni_fast_preview_specular_id = glGetUniformLocation(m_fast_preview_shader_id, "u_specular");
+    m_uni_fast_preview_shininess_id = glGetUniformLocation(m_fast_preview_shader_id, "u_shininess");
+    m_uni_fast_preview_backlight_id = glGetUniformLocation(m_fast_preview_shader_id, "u_backlight");
+
+    glcheck();
+    assert(m_uni_fast_preview_view_matrix_id != -1 &&
+           m_uni_fast_preview_projection_matrix_id != -1 &&
+           m_uni_fast_preview_positions_tex_id != -1 &&
+           m_uni_fast_preview_height_width_angle_tex_id != -1 &&
+           m_uni_fast_preview_color_tex_id != -1 &&
+           m_uni_fast_preview_segment_index_tex_id != -1 &&
+           m_uni_fast_preview_instance_offset_id != -1 &&
+           m_uni_fast_preview_camera_position_id != -1 &&
+           m_uni_fast_preview_ambient_id != -1 &&
+           m_uni_fast_preview_diffuse_id != -1 &&
+           m_uni_fast_preview_specular_id != -1 &&
+           m_uni_fast_preview_shininess_id != -1 &&
+           m_uni_fast_preview_backlight_id != -1);
+
+    m_uni_vanilla_tube_view_matrix_id = glGetUniformLocation(m_vanilla_tube_shader_id, "view_matrix");
+    m_uni_vanilla_tube_projection_matrix_id = glGetUniformLocation(m_vanilla_tube_shader_id, "projection_matrix");
+    m_uni_vanilla_tube_camera_position_id = glGetUniformLocation(m_vanilla_tube_shader_id, "camera_position");
+    m_uni_vanilla_tube_positions_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "position_tex");
+    m_uni_vanilla_tube_height_width_angle_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "height_width_angle_tex");
+    m_uni_vanilla_tube_color_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "color_tex");
+    m_uni_vanilla_tube_segment_index_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "chunk_index_tex");
+
+    glcheck();
+    assert(m_uni_vanilla_tube_view_matrix_id != -1 &&
+           m_uni_vanilla_tube_projection_matrix_id != -1 &&
+           m_uni_vanilla_tube_camera_position_id != -1 &&
+           m_uni_vanilla_tube_positions_tex_id != -1 &&
+           m_uni_vanilla_tube_height_width_angle_tex_id != -1 &&
+           m_uni_vanilla_tube_color_tex_id != -1 &&
+           m_uni_vanilla_tube_segment_index_tex_id != -1);
+
+    m_uni_wf_conserv_view_matrix_id = glGetUniformLocation(m_wireframe_conservative_shader_id, "view_matrix");
+    m_uni_wf_conserv_projection_matrix_id = glGetUniformLocation(m_wireframe_conservative_shader_id, "projection_matrix");
+    m_uni_wf_conserv_positions_tex_id = glGetUniformLocation(m_wireframe_conservative_shader_id, "position_tex");
+    m_uni_wf_conserv_height_width_angle_tex_id = glGetUniformLocation(m_wireframe_conservative_shader_id, "height_width_angle_tex");
+    m_uni_wf_conserv_segment_index_tex_id = glGetUniformLocation(m_wireframe_conservative_shader_id, "chunk_index_tex");
+    m_uni_wf_conserv_instance_offset_id = glGetUniformLocation(m_wireframe_conservative_shader_id, "u_instance_offset");
+    m_uni_wf_conserv_color_id = glGetUniformLocation(m_wireframe_conservative_shader_id, "u_color");
+
+    m_uni_wf_bound_view_matrix_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "view_matrix");
+    m_uni_wf_bound_projection_matrix_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "projection_matrix");
+    m_uni_wf_bound_camera_position_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "camera_position");
+    m_uni_wf_bound_positions_tex_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "position_tex");
+    m_uni_wf_bound_height_width_angle_tex_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "height_width_angle_tex");
+    m_uni_wf_bound_colors_tex_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "color_tex");
+    m_uni_wf_bound_color_order_tex_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "color_order_tex");
+    m_uni_wf_bound_segment_index_tex_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "chunk_index_tex");
+    m_uni_wf_bound_chunk_desc_tex_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "chunk_desc_tex");
+    m_uni_wf_bound_cross_section_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "u_cross_section");
+    m_uni_wf_bound_overlap_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "u_overlap");
+    m_uni_wf_bound_tight_proxy_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "u_tight_proxy");
+    m_uni_wf_bound_individual_edge_sdf_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "u_individual_edge_sdf");
+    m_uni_wf_bound_debug_highlight_chunk_start_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "u_debug_highlight_chunk_start");
+    m_uni_wf_bound_instance_offset_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "u_instance_offset");
+    m_uni_wf_bound_color_id = glGetUniformLocation(m_wireframe_bounding_shader_id, "u_color");
+
+    m_uni_wf_vanilla_view_matrix_id = glGetUniformLocation(m_wireframe_vanilla_shader_id, "view_matrix");
+    m_uni_wf_vanilla_projection_matrix_id = glGetUniformLocation(m_wireframe_vanilla_shader_id, "projection_matrix");
+    m_uni_wf_vanilla_positions_tex_id = glGetUniformLocation(m_wireframe_vanilla_shader_id, "position_tex");
+    m_uni_wf_vanilla_height_width_angle_tex_id = glGetUniformLocation(m_wireframe_vanilla_shader_id, "height_width_angle_tex");
+    m_uni_wf_vanilla_color_tex_id = glGetUniformLocation(m_wireframe_vanilla_shader_id, "color_tex");
+    m_uni_wf_vanilla_segment_index_tex_id = glGetUniformLocation(m_wireframe_vanilla_shader_id, "chunk_index_tex");
+    m_uni_wf_vanilla_instance_offset_id = glGetUniformLocation(m_wireframe_vanilla_shader_id, "u_instance_offset");
+    m_uni_wf_vanilla_color_id = glGetUniformLocation(m_wireframe_vanilla_shader_id, "u_color");
 #endif // ENABLE_OPENGL_ES
 
     // Unit-cube AABB proxy for SDF capsule raymarching.
@@ -941,6 +1037,26 @@ void ViewerImpl::shutdown()
         glsafe(glDeleteProgram(m_inner_core_depth_shader_id));
         m_inner_core_depth_shader_id = 0;
     }
+    if (m_fast_preview_shader_id != 0) {
+        glsafe(glDeleteProgram(m_fast_preview_shader_id));
+        m_fast_preview_shader_id = 0;
+    }
+    if (m_vanilla_tube_shader_id != 0) {
+        glsafe(glDeleteProgram(m_vanilla_tube_shader_id));
+        m_vanilla_tube_shader_id = 0;
+    }
+    if (m_wireframe_conservative_shader_id != 0) {
+        glsafe(glDeleteProgram(m_wireframe_conservative_shader_id));
+        m_wireframe_conservative_shader_id = 0;
+    }
+    if (m_wireframe_bounding_shader_id != 0) {
+        glsafe(glDeleteProgram(m_wireframe_bounding_shader_id));
+        m_wireframe_bounding_shader_id = 0;
+    }
+    if (m_wireframe_vanilla_shader_id != 0) {
+        glsafe(glDeleteProgram(m_wireframe_vanilla_shader_id));
+        m_wireframe_vanilla_shader_id = 0;
+    }
 #endif // ENABLE_OPENGL_ES
     if (m_segments_shader_id != 0) {
         glsafe(glDeleteProgram(m_segments_shader_id));
@@ -995,6 +1111,7 @@ void ViewerImpl::reset()
     delete_textures(m_depth_guard_snapshot_tex_id);
     m_depth_guard_snapshot_w = 0;
     m_depth_guard_snapshot_h = 0;
+    delete_framebuffers(m_inner_core_depth_fbo_id);
     delete_textures(m_inner_core_depth_snapshot_tex_id);
     m_inner_core_depth_snapshot_w = 0;
     m_inner_core_depth_snapshot_h = 0;
@@ -1597,6 +1714,8 @@ void ViewerImpl::update_enabled_entities()
     struct ChunkDesc { std::array<Vec4, 4> t; };
     std::vector<ChunkDesc> chunk_descs;
     std::vector<DebugChunkRecord> debug_chunks;
+    const bool individual_edge_sdf = m_settings.extrusion_render.individual_edge_sdf;
+    const bool skinny_chunk_sdf = m_settings.extrusion_render.skinny_chunk_sdf && !individual_edge_sdf;
     // Keep diagnostics meaningful on ES too, where the desktop depth guard is
     // not compiled but a parent-chunk list is still produced.
     constexpr size_t DEBUG_DEPTH_BUCKET_SIZE = 512;
@@ -1768,6 +1887,10 @@ void ViewerImpl::update_enabled_entities()
         uint32_t flags = color_vertex << 1u;
         if ((enabled_chunks.size() & 1u) != 0u)
             flags |= 1u;
+        // Bit 30 identifies a single oriented raster proxy around this skinny
+        // parent chunk. Bit 31 remains the existing per-edge tight proxy bit.
+        if (skinny_chunk_sdf)
+            flags |= 0x40000000u;
         const Vec3 a = pos3(start);
         const Vec3 b = pos3(start + count - 1);
         const Vec3 ab = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
@@ -1839,7 +1962,6 @@ void ViewerImpl::update_enabled_entities()
     // visible. During intra-layer playback a partially revealed run keeps its
     // original edges, so the timeline remains exact instead of showing future
     // toolpath prematurely.
-    const bool individual_edge_sdf = m_settings.extrusion_render.individual_edge_sdf;
     std::vector<const CollinearRenderRun*> active_collinear_runs;
     if (!individual_edge_sdf && !m_collinear_render_runs.empty()) {
         std::vector<EdgeStart> uncoalesced_edges;
@@ -1867,12 +1989,41 @@ void ViewerImpl::update_enabled_entities()
     const uint32_t max_chunk_vertices = individual_edge_sdf ? 2u : static_cast<uint32_t>(std::clamp(
         m_settings.extrusion_render.max_chunk_vertices, 1, static_cast<int>(MAX_CHUNK_VERTICES_HARD)));
 
+    // The parent SDF can safely become useful again when its centreline stays
+    // in a physically narrow strip. This is deliberately an oriented fit:
+    // an axis-aligned X/Y box would split every long diagonal line despite it
+    // being visually skinny. Include the bead diameter, not just centreline
+    // error, so "2 mm" is a real upper bound on the visible strip.
+    constexpr float SKINNY_CHUNK_MAX_WIDTH_MM = 2.0f;
+    const auto fits_skinny_chunk = [&](uint32_t start, uint32_t count) {
+        if (count < 2)
+            return true;
+        const Vec3 a = pos3(start);
+        const Vec3 b = pos3(start + count - 1);
+        const Vec3 ab = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+        const float ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        if (ab2 < 1e-8f)
+            return false;
+        float max_perpendicular = 0.0f;
+        float max_bead_width = 0.0f;
+        for (uint32_t i = start; i < start + count; ++i) {
+            const Vec3 p = pos3(i);
+            const float t = std::clamp(((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1] +
+                                        (p[2] - a[2]) * ab[2]) / ab2, 0.0f, 1.0f);
+            const Vec3 q = { a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2] };
+            max_perpendicular = std::max(max_perpendicular, std::sqrt(dist2(p, q)));
+            max_bead_width = std::max(max_bead_width, m_hwa_cpu[i][1]);
+        }
+        return max_bead_width + 2.0f * max_perpendicular <= SKINNY_CHUNK_MAX_WIDTH_MM;
+    };
+
     // Merge consecutive edges into polyline chunks.
     // Returns 0 when the chunk can extend; otherwise the break cause.
     // 1 = edge-index gap (skipped/interleaved vertex), 2 = sharp bend,
     // 3 = width/height change, 4 = max chunk verts, 5 = polyline broken
     // (invalid edge / no continuation), 6 = move-type change, 7 = extrusion
-    // role change (a separate physical bead/material boundary).
+    // role change (a separate physical bead/material boundary), 8 = exceeds
+    // the experimental 2 mm skinny-chunk strip.
     auto chunk_break_cause = [&](uint32_t chunk_start, uint32_t chunk_count,
                                  uint32_t prev_edge, uint32_t next_edge) -> uint32_t {
         if (chunk_count >= max_chunk_vertices)
@@ -1922,6 +2073,8 @@ void ViewerImpl::update_enabled_entities()
             if (chunk_hw_changed(m_hwa_cpu[last_v], m_hwa_cpu[next_v]))
                 return 3u;
         }
+        if (skinny_chunk_sdf && !fits_skinny_chunk(chunk_start, next_edge + 2u - chunk_start))
+            return 8u;
         return 0u;
     };
 
@@ -1977,8 +2130,8 @@ void ViewerImpl::update_enabled_entities()
             }
             return covered > 0.0f ? ext : 0;
         };
-        uint32_t ext_before = individual_edge_sdf ? 0u : ext_count(start, true);
-        uint32_t ext_after  = individual_edge_sdf ? 0u : ext_count(last_v, false);
+        uint32_t ext_before = (individual_edge_sdf || skinny_chunk_sdf) ? 0u : ext_count(start, true);
+        uint32_t ext_after  = (individual_edge_sdf || skinny_chunk_sdf) ? 0u : ext_count(last_v, false);
         // The shader's per-ray edge mask is 32-bit: cap extended vertices at 32.
         const uint32_t ext_budget = count < 32u ? 32u - count : 0u;
         if (ext_before + ext_after > ext_budget) {
@@ -2283,6 +2436,26 @@ void ViewerImpl::render(const Mat4x4& view_matrix, const Mat4x4& projection_matr
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
 }
 
+void ViewerImpl::render_fast_preview(const Mat4x4& view_matrix, const Mat4x4& projection_matrix)
+{
+#ifndef ENABLE_OPENGL_ES
+    if (m_settings.update_view_full_range)
+        update_view_full_range();
+    if (m_settings.update_enabled_entities)
+        update_enabled_entities();
+    if (m_settings.update_colors)
+        update_colors();
+
+    const Mat4x4 inv_view_matrix = inverse(view_matrix);
+    const Vec3 camera_position = { inv_view_matrix[12], inv_view_matrix[13], inv_view_matrix[14] };
+    render_segments_fast_preview(view_matrix, projection_matrix, camera_position);
+    render_options(view_matrix, projection_matrix);
+#else
+    (void)view_matrix;
+    (void)projection_matrix;
+#endif // ENABLE_OPENGL_ES
+}
+
 void ViewerImpl::set_view_type(EViewType type)
 {
     m_settings.view_type = type;
@@ -2426,6 +2599,7 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     const float old_cap_radius_scale = m_settings.extrusion_render.cap_radius_scale;
     const EExtrusionOverlap old_overlap = m_settings.extrusion_render.overlap;
     const bool old_individual_edge_sdf = m_settings.extrusion_render.individual_edge_sdf;
+    const bool old_skinny_chunk_sdf = m_settings.extrusion_render.skinny_chunk_sdf;
     m_settings.extrusion_render = settings;
     m_settings.extrusion_render.raymarch_steps = std::clamp(m_settings.extrusion_render.raymarch_steps, 6, 32);
     m_settings.extrusion_render.max_chunk_vertices = std::clamp(m_settings.extrusion_render.max_chunk_vertices, 1,
@@ -2442,11 +2616,17 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     m_settings.extrusion_render.rim       = std::clamp(m_settings.extrusion_render.rim,       0.0f, 1.0f);
     m_settings.extrusion_render.lod_min_bead_px = std::clamp(m_settings.extrusion_render.lod_min_bead_px, 0.0f, 300.0f);
     m_settings.extrusion_render.ssao_intensity = std::clamp(m_settings.extrusion_render.ssao_intensity, 0.0f, 1.0f);
+    m_settings.extrusion_render.ssao_radius_mm = std::clamp(m_settings.extrusion_render.ssao_radius_mm, 0.05f, 40.0f);
+    m_settings.extrusion_render.ssao_bias_mm = std::clamp(m_settings.extrusion_render.ssao_bias_mm, 0.0f, 2.0f);
+    m_settings.extrusion_render.ssao_max_depth_mm = std::clamp(m_settings.extrusion_render.ssao_max_depth_mm, 0.05f, 40.0f);
+    if (m_settings.extrusion_render.ssao_max_depth_mm < m_settings.extrusion_render.ssao_bias_mm + 0.01f)
+        m_settings.extrusion_render.ssao_max_depth_mm = m_settings.extrusion_render.ssao_bias_mm + 0.01f;
     // Chunk list is rebuilt from CPU caches; not every frame, only when these
     // change (cap_radius_scale feeds the precomputed descriptor AABB padding).
     if (old_max_chunk != m_settings.extrusion_render.max_chunk_vertices ||
         old_cap_radius_scale != m_settings.extrusion_render.cap_radius_scale ||
-        old_individual_edge_sdf != m_settings.extrusion_render.individual_edge_sdf) {
+        old_individual_edge_sdf != m_settings.extrusion_render.individual_edge_sdf ||
+        old_skinny_chunk_sdf != m_settings.extrusion_render.skinny_chunk_sdf) {
         m_settings.update_enabled_entities = true;
         // Apply immediately so the slider is noticeable without waiting for the next render flag flush.
         update_enabled_entities();
@@ -3064,6 +3244,8 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         glsafe(glUniform1i(m_uni_segments_individual_edge_sdf_id, er.individual_edge_sdf ? 1 : 0));
     if (m_uni_segments_profile_mode_id != -1)
         glsafe(glUniform1i(m_uni_segments_profile_mode_id, m_fragment_profile_mode));
+    // Desktop overrides this after choosing its proxy stream below. ES keeps
+    // its legacy segment texture and therefore uses the user setting directly.
     if (m_uni_segments_tight_proxy_id != -1)
         glsafe(glUniform1i(m_uni_segments_tight_proxy_id, er.tight_proxy ? 1 : 0));
     if (m_uni_segments_px_per_mm_id != -1)
@@ -3115,7 +3297,12 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glActiveTexture(GL_TEXTURE2));
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_colors_tex_id));
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32F, m_colors_buf_id));
-    const bool use_tight_proxy = er.tight_proxy && m_tight_proxy_count > 0;
+    const bool use_skinny_chunk_sdf = er.skinny_chunk_sdf && !er.individual_edge_sdf;
+    // Skinny chunks intentionally submit their parent descriptors directly:
+    // one raymarched SDF proxy per strip, not one proxy per G1 edge.
+    const bool use_tight_proxy = er.tight_proxy && !use_skinny_chunk_sdf && m_tight_proxy_count > 0;
+    if (m_uni_segments_tight_proxy_id != -1)
+        glsafe(glUniform1i(m_uni_segments_tight_proxy_id, use_tight_proxy ? 1 : 0));
     glsafe(glActiveTexture(GL_TEXTURE3));
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, use_tight_proxy ? m_tight_proxy_tex_id : m_enabled_segments_tex_id));
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, use_tight_proxy ? m_tight_proxy_buf_id : m_enabled_segments_buf_id));
@@ -3147,8 +3334,13 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
 
     GLint viewport[4] = { 0, 0, 0, 0 };
     glsafe(glGetIntegerv(GL_VIEWPORT, viewport));
-    const size_t bucket_count = use_tight_proxy ? m_tight_proxy_bucket_offsets.size() - 1 :
-        (m_enabled_segments_count + DEPTH_GUARD_BUCKET_SIZE - 1) / DEPTH_GUARD_BUCKET_SIZE;
+    // The experiment deliberately gives ordinary GL depth one complete draw
+    // of skinny parent chunks. It is the baseline for later conservative-vs-
+    // lenient proxy rejection, so do not introduce bucket ordering here.
+    const bool one_pass_skinny_chunks = use_skinny_chunk_sdf;
+    const size_t bucket_count = one_pass_skinny_chunks ? (m_enabled_segments_count == 0 ? 0u : 1u) :
+        (use_tight_proxy ? m_tight_proxy_bucket_offsets.size() - 1 :
+        (m_enabled_segments_count + DEPTH_GUARD_BUCKET_SIZE - 1) / DEPTH_GUARD_BUCKET_SIZE);
     const bool multi_bucket = bucket_count > 1;
     if (multi_bucket && (m_depth_guard_snapshot_tex_id == 0 ||
         m_depth_guard_snapshot_w != viewport[2] || m_depth_guard_snapshot_h != viewport[3])) {
@@ -3169,7 +3361,10 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     // tube per edge, then copy its resolved depth. The core is a strict subset
     // of the detailed SDF beads, so it is safe both as initial scene depth and
     // as a guard texture. Keep debug proxy views untouched.
-    const bool use_inner_core_depth = use_tight_proxy && er.inner_core_depth_guard &&
+    const bool hide_raytraced = er.debug_hide_raytraced;
+    const bool use_inner_core_depth = !hide_raytraced &&
+        (use_tight_proxy || use_skinny_chunk_sdf) &&
+        m_tight_proxy_count > 0 && er.inner_core_depth_guard &&
         m_fragment_profile_mode == 0 && bucket_count > 0;
 #ifndef ENABLE_OPENGL_ES
     size_t frame_profile_group_size = 1;
@@ -3200,6 +3395,7 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
 #endif // ENABLE_OPENGL_ES
     if (use_inner_core_depth && (m_inner_core_depth_snapshot_tex_id == 0 ||
         m_inner_core_depth_snapshot_w != viewport[2] || m_inner_core_depth_snapshot_h != viewport[3])) {
+        delete_framebuffers(m_inner_core_depth_fbo_id);
         delete_textures(m_inner_core_depth_snapshot_tex_id);
         glsafe(glGenTextures(1, &m_inner_core_depth_snapshot_tex_id));
         glsafe(glBindTexture(GL_TEXTURE_2D, m_inner_core_depth_snapshot_tex_id));
@@ -3211,6 +3407,22 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
         m_inner_core_depth_snapshot_w = viewport[2];
         m_inner_core_depth_snapshot_h = viewport[3];
+
+        // Its own FBO, isolated from the shared scene depth buffer: the
+        // diamond is rendered with real depth test/write, but only into
+        // this target, so an oversized diamond (see InnerCoreDepth_Vertex_
+        // Shader) can never hard-reject a genuinely visible SDF fragment
+        // via the ordinary GL depth test in the pass that follows -- it can
+        // only feed the segments shader's own advisory known_depth check.
+        glsafe(glGenFramebuffers(1, &m_inner_core_depth_fbo_id));
+        GLint prev_fbo = 0;
+        glsafe(glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo));
+        glsafe(glBindFramebuffer(GL_FRAMEBUFFER, m_inner_core_depth_fbo_id));
+        glsafe(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, m_inner_core_depth_snapshot_tex_id, 0));
+        glsafe(glDrawBuffer(GL_NONE));
+        glsafe(glReadBuffer(GL_NONE));
+        assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        glsafe(glBindFramebuffer(GL_FRAMEBUFFER, prev_fbo));
     }
 
     if (use_inner_core_depth) {
@@ -3225,6 +3437,12 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
             glsafe(glBeginQuery(GL_TIME_ELAPSED, m_frame_profile_inner_core_query));
 #endif // ENABLE_OPENGL_ES
 
+        GLint prev_draw_fbo = 0;
+        GLint prev_read_fbo = 0;
+        glsafe(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo));
+        glsafe(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo));
+        glsafe(glBindFramebuffer(GL_FRAMEBUFFER, m_inner_core_depth_fbo_id));
+        glsafe(glClear(GL_DEPTH_BUFFER_BIT));
         glsafe(glEnable(GL_DEPTH_TEST));
         glsafe(glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE));
         glsafe(glDepthMask(GL_TRUE));
@@ -3235,11 +3453,31 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         glsafe(glUniform1i(m_uni_inner_core_depth_instance_offset_id, 0));
         glsafe(glUniformMatrix4fv(m_uni_inner_core_depth_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
         glsafe(glUniformMatrix4fv(m_uni_inner_core_depth_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
+        // The detail pass may be using skinny parent chunks, but the
+        // conservative depth prepass always consumes its source-edge list.
+        glsafe(glActiveTexture(GL_TEXTURE3));
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_tight_proxy_tex_id));
+        glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, m_tight_proxy_buf_id));
         m_segment_template.render_diamond(m_tight_proxy_count);
 
+        // NOTE: a tapered pyramid end-cap extension was attempted here and
+        // reverted -- verified unsafe by --inner-core-depth-equivalence
+        // (347 changed pixels). The taper is only proven safe against the
+        // pill/chamfered-cylinder profiles along a single axis (pure lateral
+        // or pure vertical offset); the combined case (both at once, i.e. a
+        // general point on the pyramid's slanted face) can exceed the true
+        // profile for flatter beads. Do not re-add without re-deriving the
+        // general 2D bound, not just the two axis-aligned special cases.
+
+        // Rendered directly into m_inner_core_depth_snapshot_tex_id via the
+        // isolated FBO above -- no copy from the shared depth buffer needed
+        // (and no risk of the oversized diamond hard-rejecting real SDF
+        // fragments through the ordinary GL depth test in the pass that
+        // follows; see the field comment on m_inner_core_depth_fbo_id).
+        glsafe(glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw_fbo));
+        glsafe(glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read_fbo));
         glsafe(glActiveTexture(GL_TEXTURE6));
         glsafe(glBindTexture(GL_TEXTURE_2D, m_inner_core_depth_snapshot_tex_id));
-        glsafe(glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport[0], viewport[1], viewport[2], viewport[3]));
         if (m_frame_profiling_enabled) {
 #ifndef ENABLE_OPENGL_ES
             if (m_frame_profile_uses_gpu_timers)
@@ -3258,6 +3496,10 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         if (!curr_depth_test)
             glsafe(glDisable(GL_DEPTH_TEST));
         glsafe(glUseProgram(m_segments_shader_id));
+        glsafe(glActiveTexture(GL_TEXTURE3));
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, use_tight_proxy ? m_tight_proxy_tex_id : m_enabled_segments_tex_id));
+        glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI,
+                           use_tight_proxy ? m_tight_proxy_buf_id : m_enabled_segments_buf_id));
     }
 
     if (m_uni_segments_prev_depth_tex_id != -1)
@@ -3290,10 +3532,12 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
 #endif // ENABLE_OPENGL_ES
     }
 
-    for (size_t bucket = 0; bucket < bucket_count; ++bucket) {
-        const size_t offset = use_tight_proxy ? m_tight_proxy_bucket_offsets[bucket] : bucket * DEPTH_GUARD_BUCKET_SIZE;
-        const size_t end = use_tight_proxy ? m_tight_proxy_bucket_offsets[bucket + 1] :
-            std::min(offset + DEPTH_GUARD_BUCKET_SIZE, m_enabled_segments_count);
+    for (size_t bucket = 0; !hide_raytraced && bucket < bucket_count; ++bucket) {
+        const size_t offset = one_pass_skinny_chunks ? 0u :
+            (use_tight_proxy ? m_tight_proxy_bucket_offsets[bucket] : bucket * DEPTH_GUARD_BUCKET_SIZE);
+        const size_t end = one_pass_skinny_chunks ? m_enabled_segments_count :
+            (use_tight_proxy ? m_tight_proxy_bucket_offsets[bucket + 1] :
+            std::min(offset + DEPTH_GUARD_BUCKET_SIZE, m_enabled_segments_count));
         const size_t count = end - offset;
         const bool use_guard = bucket > 0;
 #ifndef ENABLE_OPENGL_ES
@@ -3349,6 +3593,8 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
             ++m_last_frame_profile.bucket_count;
         }
     }
+
+    render_proxy_wireframe_overlays(view_matrix, projection_matrix, camera_position, use_tight_proxy);
 #endif // ENABLE_OPENGL_ES
 
     glsafe(glCullFace(curr_cull_face_mode));
@@ -3371,6 +3617,185 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glBindTexture(GL_TEXTURE_2D, curr_bound_texture));
 #endif // ENABLE_OPENGL_ES
     glsafe(glActiveTexture(curr_active_texture));
+}
+
+#ifndef ENABLE_OPENGL_ES
+void ViewerImpl::render_proxy_wireframe_overlays(const Mat4x4& view_matrix, const Mat4x4& projection_matrix,
+                                                 const Vec3& camera_position, bool use_tight_proxy)
+{
+    const auto& er = m_settings.extrusion_render;
+    if (!er.debug_wireframe_conservative && !er.debug_wireframe_bounding && !er.debug_wireframe_vanilla)
+        return;
+
+    GLboolean curr_depth_mask = GL_TRUE;
+    glsafe(glGetBooleanv(GL_DEPTH_WRITEMASK, &curr_depth_mask));
+    const bool curr_depth_test = glIsEnabled(GL_DEPTH_TEST);
+    const bool curr_cull_face = glIsEnabled(GL_CULL_FACE);
+    GLint curr_polygon_mode[2] = { GL_FILL, GL_FILL };
+    glsafe(glGetIntegerv(GL_POLYGON_MODE, curr_polygon_mode));
+
+    // Conserv/vanilla diamonds live inside the SDF bead; depth testing would
+    // hide them entirely. Draw all proxy wireframes on top so they read.
+    glsafe(glDisable(GL_DEPTH_TEST));
+    glsafe(glDepthMask(GL_FALSE));
+    glsafe(glDisable(GL_CULL_FACE));
+    glsafe(glPolygonMode(GL_FRONT_AND_BACK, GL_LINE));
+    glsafe(glLineWidth(1.5f));
+
+    // Positions / HWA / colours are already bound on units 0-2 from the SDF pass.
+    // Rebind the instance streams per overlay so each path sees the right list.
+
+    if (er.debug_wireframe_conservative && m_wireframe_conservative_shader_id != 0 && m_tight_proxy_count > 0) {
+        glsafe(glUseProgram(m_wireframe_conservative_shader_id));
+        glsafe(glUniformMatrix4fv(m_uni_wf_conserv_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
+        glsafe(glUniformMatrix4fv(m_uni_wf_conserv_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
+        glsafe(glUniform1i(m_uni_wf_conserv_positions_tex_id, 0));
+        glsafe(glUniform1i(m_uni_wf_conserv_height_width_angle_tex_id, 1));
+        glsafe(glUniform1i(m_uni_wf_conserv_segment_index_tex_id, 3));
+        glsafe(glUniform1i(m_uni_wf_conserv_instance_offset_id, 0));
+        // Magenta: inner-core depth diamonds.
+        glsafe(glUniform3f(m_uni_wf_conserv_color_id, 1.0f, 0.2f, 0.85f));
+        glsafe(glActiveTexture(GL_TEXTURE3));
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_tight_proxy_tex_id));
+        glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, m_tight_proxy_buf_id));
+        m_segment_template.render_diamond(m_tight_proxy_count);
+    }
+
+    if (er.debug_wireframe_bounding && m_wireframe_bounding_shader_id != 0) {
+        const size_t count = use_tight_proxy ? m_tight_proxy_count : m_enabled_segments_count;
+        if (count > 0) {
+            glsafe(glUseProgram(m_wireframe_bounding_shader_id));
+            glsafe(glUniformMatrix4fv(m_uni_wf_bound_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
+            glsafe(glUniformMatrix4fv(m_uni_wf_bound_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
+            glsafe(glUniform3fv(m_uni_wf_bound_camera_position_id, 1, camera_position.data()));
+            glsafe(glUniform1i(m_uni_wf_bound_positions_tex_id, 0));
+            glsafe(glUniform1i(m_uni_wf_bound_height_width_angle_tex_id, 1));
+            glsafe(glUniform1i(m_uni_wf_bound_colors_tex_id, 2));
+            if (m_uni_wf_bound_color_order_tex_id != -1)
+                glsafe(glUniform1i(m_uni_wf_bound_color_order_tex_id, 7));
+            glsafe(glUniform1i(m_uni_wf_bound_segment_index_tex_id, 3));
+            if (m_uni_wf_bound_chunk_desc_tex_id != -1)
+                glsafe(glUniform1i(m_uni_wf_bound_chunk_desc_tex_id, 4));
+            if (m_uni_wf_bound_cross_section_id != -1)
+                glsafe(glUniform1i(m_uni_wf_bound_cross_section_id, static_cast<int>(er.cross_section)));
+            if (m_uni_wf_bound_overlap_id != -1)
+                glsafe(glUniform1i(m_uni_wf_bound_overlap_id, static_cast<int>(er.overlap)));
+            if (m_uni_wf_bound_tight_proxy_id != -1)
+                glsafe(glUniform1i(m_uni_wf_bound_tight_proxy_id, use_tight_proxy ? 1 : 0));
+            if (m_uni_wf_bound_individual_edge_sdf_id != -1)
+                glsafe(glUniform1i(m_uni_wf_bound_individual_edge_sdf_id, er.individual_edge_sdf ? 1 : 0));
+            if (m_uni_wf_bound_debug_highlight_chunk_start_id != -1)
+                glsafe(glUniform1i(m_uni_wf_bound_debug_highlight_chunk_start_id, -1));
+            if (m_uni_wf_bound_instance_offset_id != -1)
+                glsafe(glUniform1i(m_uni_wf_bound_instance_offset_id, 0));
+            // Cyan: SDF rasterization boxes (tight / skinny / AABB).
+            glsafe(glUniform3f(m_uni_wf_bound_color_id, 0.15f, 0.95f, 1.0f));
+            glsafe(glActiveTexture(GL_TEXTURE3));
+            glsafe(glBindTexture(GL_TEXTURE_BUFFER, use_tight_proxy ? m_tight_proxy_tex_id : m_enabled_segments_tex_id));
+            glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI,
+                               use_tight_proxy ? m_tight_proxy_buf_id : m_enabled_segments_buf_id));
+            glsafe(glActiveTexture(GL_TEXTURE4));
+            glsafe(glBindTexture(GL_TEXTURE_BUFFER, use_tight_proxy ? m_tight_proxy_desc_tex_id : m_chunk_desc_tex_id));
+            glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F,
+                               use_tight_proxy ? m_tight_proxy_desc_buf_id : m_chunk_desc_buf_id));
+            m_segment_template.render(count);
+        }
+    }
+
+    if (er.debug_wireframe_vanilla && m_wireframe_vanilla_shader_id != 0 && m_tight_proxy_count > 0) {
+        glsafe(glUseProgram(m_wireframe_vanilla_shader_id));
+        glsafe(glUniformMatrix4fv(m_uni_wf_vanilla_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
+        glsafe(glUniformMatrix4fv(m_uni_wf_vanilla_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
+        glsafe(glUniform1i(m_uni_wf_vanilla_positions_tex_id, 0));
+        glsafe(glUniform1i(m_uni_wf_vanilla_height_width_angle_tex_id, 1));
+        glsafe(glUniform1i(m_uni_wf_vanilla_color_tex_id, 2));
+        glsafe(glUniform1i(m_uni_wf_vanilla_segment_index_tex_id, 3));
+        glsafe(glUniform1i(m_uni_wf_vanilla_instance_offset_id, 0));
+        // Yellow: 0.35× fast-preview diamonds.
+        glsafe(glUniform3f(m_uni_wf_vanilla_color_id, 1.0f, 0.9f, 0.15f));
+        glsafe(glActiveTexture(GL_TEXTURE3));
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_tight_proxy_tex_id));
+        glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, m_tight_proxy_buf_id));
+        m_segment_template.render_diamond(m_tight_proxy_count);
+    }
+
+    glsafe(glPolygonMode(GL_FRONT_AND_BACK, curr_polygon_mode[0]));
+    glsafe(glDepthMask(curr_depth_mask));
+    if (curr_cull_face)
+        glsafe(glEnable(GL_CULL_FACE));
+    else
+        glsafe(glDisable(GL_CULL_FACE));
+    if (!curr_depth_test)
+        glsafe(glDisable(GL_DEPTH_TEST));
+}
+
+void ViewerImpl::render_segments_fast_preview(const Mat4x4& view_matrix, const Mat4x4& projection_matrix,
+                                               const Vec3& camera_position)
+#else
+void ViewerImpl::render_segments_fast_preview(const Mat4x4&, const Mat4x4&, const Vec3&)
+#endif
+{
+#ifndef ENABLE_OPENGL_ES
+    // The tight-proxy stream enumerates one entry per physical G-code edge,
+    // which is exactly what the vanilla tube (one prism per edge) needs.
+    if (m_vanilla_tube_shader_id == 0 || m_tight_proxy_count == 0)
+        return;
+
+    int curr_active_texture = 0;
+    glsafe(glGetIntegerv(GL_ACTIVE_TEXTURE, &curr_active_texture));
+    int curr_shader = 0;
+    glsafe(glGetIntegerv(GL_CURRENT_PROGRAM, &curr_shader));
+    const bool curr_depth_test = glIsEnabled(GL_DEPTH_TEST);
+    const bool curr_cull_face = glIsEnabled(GL_CULL_FACE);
+    // The camera-facing billboard flip (horizontal_vertical_view_signs_array
+    // in the vertex shader) deliberately reorients each instance's winding
+    // per frame to keep the right silhouette from any angle, so it is not
+    // consistently front- or back-facing. Face culling must stay off here,
+    // same as the original pre-raymarch renderer did around this same draw.
+    glsafe(glDisable(GL_CULL_FACE));
+
+    glsafe(glUseProgram(m_vanilla_tube_shader_id));
+    glsafe(glUniformMatrix4fv(m_uni_vanilla_tube_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
+    glsafe(glUniformMatrix4fv(m_uni_vanilla_tube_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
+    glsafe(glUniform3fv(m_uni_vanilla_tube_camera_position_id, 1, camera_position.data()));
+    glsafe(glUniform1i(m_uni_vanilla_tube_positions_tex_id, 0));
+    glsafe(glUniform1i(m_uni_vanilla_tube_height_width_angle_tex_id, 1));
+    glsafe(glUniform1i(m_uni_vanilla_tube_color_tex_id, 2));
+    glsafe(glUniform1i(m_uni_vanilla_tube_segment_index_tex_id, 3));
+
+    std::array<int, 4> curr_bound_texture = { 0, 0, 0, 0 };
+    for (int i = 0; i < static_cast<int>(curr_bound_texture.size()); ++i) {
+        glsafe(glActiveTexture(GL_TEXTURE0 + i));
+        glsafe(glGetIntegerv(GL_TEXTURE_BINDING_BUFFER, &curr_bound_texture[i]));
+    }
+
+    glsafe(glActiveTexture(GL_TEXTURE0));
+    glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_positions_tex_id));
+    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, m_positions_buf_id));
+    glsafe(glActiveTexture(GL_TEXTURE1));
+    glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_heights_widths_angles_tex_id));
+    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, m_heights_widths_angles_buf_id));
+    glsafe(glActiveTexture(GL_TEXTURE2));
+    glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_colors_tex_id));
+    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32F, m_colors_buf_id));
+    glsafe(glActiveTexture(GL_TEXTURE3));
+    glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_tight_proxy_tex_id));
+    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, m_tight_proxy_buf_id));
+
+    glsafe(glEnable(GL_DEPTH_TEST));
+    m_segment_template.render_vanilla_tube(m_tight_proxy_count);
+    if (!curr_depth_test)
+        glsafe(glDisable(GL_DEPTH_TEST));
+    if (curr_cull_face)
+        glsafe(glEnable(GL_CULL_FACE));
+
+    for (int i = 0; i < static_cast<int>(curr_bound_texture.size()); ++i) {
+        glsafe(glActiveTexture(GL_TEXTURE0 + i));
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, curr_bound_texture[i]));
+    }
+    glsafe(glUseProgram(curr_shader));
+    glsafe(glActiveTexture(curr_active_texture));
+#endif // ENABLE_OPENGL_ES
 }
 
 void ViewerImpl::render_options(const Mat4x4& view_matrix, const Mat4x4& projection_matrix)

@@ -71,6 +71,11 @@ public:
     // Render the toolpaths
     //
     void render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
+    // Cheap stand-in for render(): draws only the conservative inner-core
+    // diamond mesh, shaded, and skips the SDF raymarch entirely. Intended
+    // for camera-drag frames where the full result can't keep up; see
+    // GCodeViewer::render_interactive_toolpaths in the app for the caller.
+    void render_fast_preview(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
     void set_frame_profiling_enabled(bool enabled) { m_frame_profiling_enabled = enabled; }
     const FrameRenderProfile& get_last_frame_profile() const { return m_last_frame_profile; }
     void set_fragment_profile_mode(int mode) { m_fragment_profile_mode = mode < 0 ? 0 : (mode > 3 ? 3 : mode); }
@@ -371,6 +376,16 @@ private:
     //
     unsigned int m_segments_shader_id{ 0 };
     unsigned int m_inner_core_depth_shader_id{ 0 };
+    unsigned int m_fast_preview_shader_id{ 0 };
+    // Interactive quick-preview: real triangle mesh, no raymarch (see
+    // VanillaTube_Vertex_Shader). This is what GCodeViewer actually draws
+    // while the camera is moving; m_fast_preview_shader_id above is now used
+    // only by the debug wireframe overlay.
+    unsigned int m_vanilla_tube_shader_id{ 0 };
+    // Desktop debug overlays: live proxy VS + flat-colour FS, drawn as lines.
+    unsigned int m_wireframe_conservative_shader_id{ 0 };
+    unsigned int m_wireframe_bounding_shader_id{ 0 };
+    unsigned int m_wireframe_vanilla_shader_id{ 0 };
     unsigned int m_options_shader_id{ 0 };
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     unsigned int m_cog_marker_shader_id{ 0 };
@@ -423,8 +438,63 @@ private:
     int m_uni_inner_core_depth_height_width_angle_tex_id{ -1 };
     int m_uni_inner_core_depth_segment_index_tex_id{ -1 };
     int m_uni_inner_core_depth_instance_offset_id{ -1 };
+    // Uniforms for the fast (unshaded-mesh-turned-shaded) interactive preview.
+    int m_uni_fast_preview_view_matrix_id{ -1 };
+    int m_uni_fast_preview_projection_matrix_id{ -1 };
+    int m_uni_fast_preview_positions_tex_id{ -1 };
+    int m_uni_fast_preview_height_width_angle_tex_id{ -1 };
+    int m_uni_fast_preview_color_tex_id{ -1 };
+    int m_uni_fast_preview_segment_index_tex_id{ -1 };
+    int m_uni_fast_preview_instance_offset_id{ -1 };
+    int m_uni_fast_preview_camera_position_id{ -1 };
+    int m_uni_fast_preview_ambient_id{ -1 };
+    int m_uni_fast_preview_diffuse_id{ -1 };
+    int m_uni_fast_preview_specular_id{ -1 };
+    int m_uni_fast_preview_shininess_id{ -1 };
+    int m_uni_fast_preview_backlight_id{ -1 };
+    // Uniforms for the interactive quick-preview (real mesh, no shrink/lit
+    // constants -- lighting is baked into the shader, ported as-is).
+    int m_uni_vanilla_tube_view_matrix_id{ -1 };
+    int m_uni_vanilla_tube_projection_matrix_id{ -1 };
+    int m_uni_vanilla_tube_camera_position_id{ -1 };
+    int m_uni_vanilla_tube_positions_tex_id{ -1 };
+    int m_uni_vanilla_tube_height_width_angle_tex_id{ -1 };
+    int m_uni_vanilla_tube_color_tex_id{ -1 };
+    int m_uni_vanilla_tube_segment_index_tex_id{ -1 };
+    // Conservative / bounding / vanilla proxy wireframe overlays.
+    int m_uni_wf_conserv_view_matrix_id{ -1 };
+    int m_uni_wf_conserv_projection_matrix_id{ -1 };
+    int m_uni_wf_conserv_positions_tex_id{ -1 };
+    int m_uni_wf_conserv_height_width_angle_tex_id{ -1 };
+    int m_uni_wf_conserv_segment_index_tex_id{ -1 };
+    int m_uni_wf_conserv_instance_offset_id{ -1 };
+    int m_uni_wf_conserv_color_id{ -1 };
+    int m_uni_wf_bound_view_matrix_id{ -1 };
+    int m_uni_wf_bound_projection_matrix_id{ -1 };
+    int m_uni_wf_bound_camera_position_id{ -1 };
+    int m_uni_wf_bound_positions_tex_id{ -1 };
+    int m_uni_wf_bound_height_width_angle_tex_id{ -1 };
+    int m_uni_wf_bound_colors_tex_id{ -1 };
+    int m_uni_wf_bound_color_order_tex_id{ -1 };
+    int m_uni_wf_bound_segment_index_tex_id{ -1 };
+    int m_uni_wf_bound_chunk_desc_tex_id{ -1 };
+    int m_uni_wf_bound_cross_section_id{ -1 };
+    int m_uni_wf_bound_overlap_id{ -1 };
+    int m_uni_wf_bound_tight_proxy_id{ -1 };
+    int m_uni_wf_bound_individual_edge_sdf_id{ -1 };
+    int m_uni_wf_bound_debug_highlight_chunk_start_id{ -1 };
+    int m_uni_wf_bound_instance_offset_id{ -1 };
+    int m_uni_wf_bound_color_id{ -1 };
+    int m_uni_wf_vanilla_view_matrix_id{ -1 };
+    int m_uni_wf_vanilla_projection_matrix_id{ -1 };
+    int m_uni_wf_vanilla_positions_tex_id{ -1 };
+    int m_uni_wf_vanilla_height_width_angle_tex_id{ -1 };
+    int m_uni_wf_vanilla_color_tex_id{ -1 };
+    int m_uni_wf_vanilla_segment_index_tex_id{ -1 };
+    int m_uni_wf_vanilla_instance_offset_id{ -1 };
+    int m_uni_wf_vanilla_color_id{ -1 };
     //
-    // Caches for OpenGL uniforms id for options shader 
+    // Caches for OpenGL uniforms id for options shader
     //
     int m_uni_options_view_matrix_id{ -1 };
     int m_uni_options_projection_matrix_id{ -1 };
@@ -582,6 +652,13 @@ private:
     int m_depth_guard_snapshot_h{ 0 };
     // Snapshot of the global inner diamond tubes. It stays fixed while the
     // detailed passes replace the main depth buffer with real SDF surfaces.
+    // Rendered into its own FBO (m_inner_core_depth_fbo_id), never the
+    // shared scene depth buffer: the diamond is deliberately oversized
+    // relative to the true bead (see InnerCoreDepth_Vertex_Shader), so its
+    // depth is only a safe *advisory* hint for the segments shader's own
+    // texelFetch-based known_depth check, never a hard GL depth-test input
+    // for the detailed SDF pass that follows.
+    unsigned int m_inner_core_depth_fbo_id{ 0 };
     unsigned int m_inner_core_depth_snapshot_tex_id{ 0 };
     int m_inner_core_depth_snapshot_w{ 0 };
     int m_inner_core_depth_snapshot_h{ 0 };
@@ -623,6 +700,11 @@ private:
     void update_color_ranges();
     void update_heights_widths();
     void render_segments(const Mat4x4& view_matrix, const Mat4x4& projection_matrix, const Vec3& camera_position);
+#ifndef ENABLE_OPENGL_ES
+    void render_segments_fast_preview(const Mat4x4& view_matrix, const Mat4x4& projection_matrix, const Vec3& camera_position);
+    void render_proxy_wireframe_overlays(const Mat4x4& view_matrix, const Mat4x4& projection_matrix,
+                                         const Vec3& camera_position, bool use_tight_proxy);
+#endif // ENABLE_OPENGL_ES
     void render_options(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
     void resolve_frame_profile_queries();
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS

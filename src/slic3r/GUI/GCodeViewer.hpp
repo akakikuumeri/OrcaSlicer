@@ -246,6 +246,43 @@ mutable bool m_no_render_path { false };
     libvgcode::Viewer m_viewer;
     bool m_loaded_as_preview{ false };
 
+    // Backing store for a full-quality (raymarched) toolpath frame that is
+    // rendered in the background while the camera is moving, so it can be
+    // presented the instant it is ready without ever having blocked a frame.
+    // See render_interactive_toolpaths().
+    struct InteractivePreview
+    {
+        unsigned int framebuffer{ 0 };
+        unsigned int color_texture{ 0 };
+        unsigned int depth_texture{ 0 };
+        int width{ 0 };
+        int height{ 0 };
+        // GLsync for the full-quality render currently in flight, or nullptr.
+        // Stored as void* so this header does not need a GL types include.
+        void* fence{ nullptr };
+        bool has_camera{ false };
+        std::array<float, 32> camera{};       // camera as of the previous call
+        std::array<float, 32> pending_camera{}; // camera the in-flight render targets
+        // Content serial the in-flight background render was started with.
+        // Presenting must refuse a fence if the serial moved (e.g. debug toggle).
+        size_t pending_content_serial{ 0 };
+        // True once a full-quality frame has been shown for the camera in
+        // `camera` with no movement since. Cleared as soon as the camera
+        // moves; prevents re-triggering a redundant background render every
+        // frame while genuinely idle.
+        bool settled_shown{ false };
+        // Idle paints blit this cached bed+toolpath frame instead of
+        // re-raymarching. Invalid when settled_shown is false or the keys below differ.
+        libvgcode::Interval settled_visible_range{ size_t(-1), size_t(-1) };
+        libvgcode::EViewType settled_view_type{ libvgcode::EViewType::FeatureType };
+        libvgcode::ExtrusionRenderSettings settled_settings{};
+        size_t settled_content_serial{ 0 };
+    };
+    InteractivePreview m_interactive_preview;
+    // Bumped when toolpath pixels change for reasons other than the camera
+    // (settings, reload). Forces the idle blit cache to rebuild.
+    size_t m_toolpath_content_serial{ 0 };
+
     // Opt-in visual aid for the desktop tight-proxy renderer. It selects the
     // edge under the mouse, outlines its physical proxy, and asks libvgcode
     // for the actual parent SDF chunk instead of reimplementing chunking here.
@@ -382,6 +419,10 @@ private:
     //BBS: always load shell at preview
     //void load_shells(const Print& print);
     void render_toolpaths();
+    // Cheap unshaded-mesh preview of the toolpaths (see libvgcode
+    // Viewer::render_fast_preview): no SDF raymarch, safe to call every frame.
+    void render_toolpaths_fast_preview();
+    void render_interactive_toolpaths(int canvas_width, int canvas_height);
     void render_tight_proxy_debug();
     void render_shells(int canvas_width, int canvas_height);
 

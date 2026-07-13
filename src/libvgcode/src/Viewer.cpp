@@ -42,6 +42,11 @@ void Viewer::render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix)
     m_impl->render(view_matrix, projection_matrix);
 }
 
+void Viewer::render_fast_preview(const Mat4x4& view_matrix, const Mat4x4& projection_matrix)
+{
+    m_impl->render_fast_preview(view_matrix, projection_matrix);
+}
+
 void Viewer::set_frame_profiling_enabled(bool enabled)
 {
     m_impl->set_frame_profiling_enabled(enabled);

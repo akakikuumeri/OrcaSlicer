@@ -60,6 +60,12 @@ public:
     // using the given camera matrices.
     //
     void render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
+    //
+    // Cheap stand-in for render(): draws only the conservative inner-core
+    // diamond mesh, shaded, skipping the SDF raymarch entirely. Desktop only.
+    // Intended for camera-drag frames where render() can't keep up.
+    //
+    void render_fast_preview(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
 
     // Enables synchronized per-frame profiling. This is intended for
     // diagnostics only: it serializes GPU work and will reduce FPS.

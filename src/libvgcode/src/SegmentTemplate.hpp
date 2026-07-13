@@ -30,6 +30,12 @@ public:
     // prepass. Its diamond cross section is strictly inside every supported
     // detailed bead profile, so it can only hide work, never visible material.
     void render_diamond(size_t count);
+    // Eight-vertex instanced "spike" prism -- the pre-raymarch, real-geometry
+    // extrusion tube (rasterized triangles, no SDF march). Its vertex shader
+    // expands each instance to the actual visible bead shape with billboarded
+    // caps at joints. Used as the cheap interactive preview while the camera
+    // is moving; see ViewerImpl::render_segments_fast_preview.
+    void render_vanilla_tube(size_t count);
 
     size_t size_in_bytes_gpu() const { return m_size_in_bytes_gpu; }
 
@@ -40,6 +46,9 @@ private:
     unsigned int m_diamond_vao_id{ 0 };
     unsigned int m_diamond_vbo_id{ 0 };
     int m_diamond_vertex_count{ 0 };
+    unsigned int m_vanilla_tube_vao_id{ 0 };
+    unsigned int m_vanilla_tube_vbo_id{ 0 };
+    int m_vanilla_tube_vertex_count{ 0 };
     size_t m_size_in_bytes_gpu{ 0 };
 };
 

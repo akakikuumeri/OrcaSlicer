@@ -22,12 +22,18 @@ int main(int argc, char* argv[])
         bool profile_extreme_inner_core_depth_guard = true;
         bool retract_marker_scene = false;
         std::filesystem::path retract_marker_out = "extrusion_preview_retract_marker.png";
+        bool fast_preview_scene = false;
+        std::filesystem::path fast_preview_full_out = "extrusion_preview_fast_preview_full.png";
+        std::filesystem::path fast_preview_fast_out = "extrusion_preview_fast_preview_fast.png";
+        bool inner_core_depth_diff = false;
+        std::filesystem::path inner_core_depth_diff_dir = ".";
         bool tight_proxy_equivalence = false;
         bool chunk_debug_inspector = false;
         bool collinear_render_coalescing = false;
         bool inner_core_depth_equivalence = false;
         bool benchy_scenes = false;
         bool benchy_individual_edge_sdf = false;
+        bool benchy_skinny_chunk_sdf = false;
         std::filesystem::path benchy_scene_dir = "benchy-scenes";
         std::filesystem::path gcode_bench;
         float gcode_bench_half_h = 3.f;
@@ -38,6 +44,7 @@ int main(int argc, char* argv[])
         bool gcode_bench_chunk_scaling = false;
         bool gcode_bench_tight_proxy = false;
         bool gcode_bench_individual_edge_sdf = false;
+        bool gcode_bench_skinny_chunk_sdf = false;
         bool gcode_bench_inner_core_depth_guard = true;
         bool gcode_bench_frame_breakdown = false;
         int gcode_bench_max_chunk_vertices = 8;
@@ -55,6 +62,18 @@ int main(int argc, char* argv[])
                 if (i + 1 < argc && argv[i + 1][0] != '-')
                     retract_marker_out = argv[++i];
             }
+            else if (arg == "--fast-preview-scene") {
+                fast_preview_scene = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-')
+                    fast_preview_full_out = argv[++i];
+                if (i + 1 < argc && argv[i + 1][0] != '-')
+                    fast_preview_fast_out = argv[++i];
+            }
+            else if (arg == "--inner-core-depth-diff") {
+                inner_core_depth_diff = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-')
+                    inner_core_depth_diff_dir = argv[++i];
+            }
             else if (arg == "--tight-proxy-equivalence")
                 tight_proxy_equivalence = true;
             else if (arg == "--chunk-debug-inspector")
@@ -71,6 +90,12 @@ int main(int argc, char* argv[])
             else if (arg == "--benchy-individual-edge-sdf") {
                 benchy_scenes = true;
                 benchy_individual_edge_sdf = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-')
+                    benchy_scene_dir = argv[++i];
+            }
+            else if (arg == "--benchy-skinny-chunk-sdf") {
+                benchy_scenes = true;
+                benchy_skinny_chunk_sdf = true;
                 if (i + 1 < argc && argv[i + 1][0] != '-')
                     benchy_scene_dir = argv[++i];
             }
@@ -94,6 +119,8 @@ int main(int argc, char* argv[])
                 gcode_bench_tight_proxy = true;
             else if (arg == "--gcode-bench-individual-edge-sdf")
                 gcode_bench_individual_edge_sdf = true;
+            else if (arg == "--gcode-bench-skinny-chunk-sdf")
+                gcode_bench_skinny_chunk_sdf = true;
             else if (arg == "--gcode-bench-no-inner-core-depth-guard")
                 gcode_bench_inner_core_depth_guard = false;
             else if (arg == "--gcode-bench-frame-breakdown")
@@ -111,9 +138,10 @@ int main(int argc, char* argv[])
             else if (arg == "--out-lod" && i + 1 < argc)
                 out_lod = argv[++i];
             else if (arg == "--help" || arg == "-h") {
-                std::cout << "Usage: extrusion_preview_render [--benchy-scenes [output-dir]] [--benchy-individual-edge-sdf [output-dir]] [--retract-marker-scene [output]] [--tight-proxy-equivalence] [--chunk-debug-inspector] [--collinear-render-coalescing] [--inner-core-depth-equivalence] [--gcode-bench path]"
+                std::cout << "Usage: extrusion_preview_render [--benchy-scenes [output-dir]] [--benchy-individual-edge-sdf [output-dir]] [--benchy-skinny-chunk-sdf [output-dir]] [--retract-marker-scene [output]] [--fast-preview-scene [full-output] [fast-output]] [--tight-proxy-equivalence] [--chunk-debug-inspector] [--collinear-render-coalescing] [--inner-core-depth-equivalence] [--gcode-bench path]"
                              " [--gcode-bench-tight-proxy] [--gcode-bench-max-chunk-vertices n]"
                              " [--gcode-bench-individual-edge-sdf]"
+                             " [--gcode-bench-skinny-chunk-sdf]"
                              " [--gcode-bench-no-inner-core-depth-guard]"
                              " [--gcode-bench-frame-breakdown]"
                              " [--out-l path] [--out-arc path] [--out-grazing path] [--out-lod path]\n";
@@ -133,6 +161,15 @@ int main(int argc, char* argv[])
             extrusion_preview::verify_retract_marker_visibility();
             extrusion_preview::render_retract_marker_preview(retract_marker_out);
             std::cout << "Wrote " << retract_marker_out << '\n';
+            return 0;
+        }
+        if (fast_preview_scene) {
+            extrusion_preview::render_fast_preview_scene(fast_preview_full_out, fast_preview_fast_out);
+            std::cout << "Wrote " << fast_preview_full_out << " and " << fast_preview_fast_out << '\n';
+            return 0;
+        }
+        if (inner_core_depth_diff) {
+            extrusion_preview::dump_inner_core_depth_diff(inner_core_depth_diff_dir);
             return 0;
         }
         if (tight_proxy_equivalence) {
@@ -163,7 +200,8 @@ int main(int argc, char* argv[])
             return difference.changed_pixels < 200 && difference.mean_channel_delta < 0.005 ? 0 : 1;
         }
         if (benchy_scenes) {
-            extrusion_preview::render_benchy_scene_set(VGCODE_BENCHY_GCODE_PATH, benchy_scene_dir, benchy_individual_edge_sdf);
+            extrusion_preview::render_benchy_scene_set(VGCODE_BENCHY_GCODE_PATH, benchy_scene_dir,
+                                                        benchy_individual_edge_sdf, benchy_skinny_chunk_sdf);
             return 0;
         }
         if (!gcode_bench.empty()) {
@@ -179,7 +217,8 @@ int main(int argc, char* argv[])
             extrusion_preview::run_gcode_benchmark(gcode_bench, gcode_bench_half_h, gcode_bench_offset_x,
                                                    gcode_bench_offset_y, gcode_bench_layer_scaling, gcode_bench_profile_mode,
                                                    gcode_bench_max_chunk_vertices, gcode_bench_tight_proxy,
-                                                   gcode_bench_inner_core_depth_guard, gcode_bench_individual_edge_sdf);
+                                                   gcode_bench_inner_core_depth_guard, gcode_bench_individual_edge_sdf,
+                                                   gcode_bench_skinny_chunk_sdf);
             return 0;
         }
 

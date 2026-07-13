@@ -276,6 +276,228 @@ inline void compile_libvgcode_shaders()
     compile("segments", libvgcode::Segments_Vertex_Shader, libvgcode::Segments_Fragment_Shader);
 }
 
+// Fullscreen toolpath SSAO — keeps parity with resources/shaders/140/toolpath_ssao.fs.
+inline const char* Toolpath_SSAO_Vertex_Shader = R"(#version 150
+in vec2 v_position;
+out vec2 tex_coord;
+void main()
+{
+    tex_coord = v_position * 0.5 + 0.5;
+    gl_Position = vec4(v_position, 0.0, 1.0);
+}
+)";
+
+inline const char* Toolpath_SSAO_Fragment_Shader = R"(#version 150
+uniform sampler2D color_texture;
+uniform sampler2D depth_texture;
+uniform vec2 inv_tex_size;
+uniform float z_near;
+uniform float z_far;
+uniform float ao_intensity;
+uniform int is_ortho;
+uniform float px_per_mm;
+in vec2 tex_coord;
+out vec4 frag_color;
+
+float linearize_depth(float depth)
+{
+    if (depth >= 0.9999)
+        return z_far;
+    if (is_ortho != 0)
+        return mix(z_near, z_far, depth);
+    float z = depth * 2.0 - 1.0;
+    return (2.0 * z_near * z_far) / (z_far + z_near - z * (z_far - z_near));
+}
+
+float sample_depth(vec2 uv)
+{
+    return linearize_depth(texture(depth_texture, uv).r);
+}
+
+bool is_background(float d)
+{
+    return d >= z_far * 0.995;
+}
+
+float accumulate_scale(vec2 center_uv, float depth_c, vec3 normal,
+                       float radius_mm, float disocclude_mm, float mm_per_px)
+{
+    float radius_px = max(radius_mm / mm_per_px, 1.0);
+    vec2 offsets[8];
+    offsets[0] = vec2( 1.0,  0.0);
+    offsets[1] = vec2(-1.0,  0.0);
+    offsets[2] = vec2( 0.0,  1.0);
+    offsets[3] = vec2( 0.0, -1.0);
+    offsets[4] = vec2( 0.7,  0.7);
+    offsets[5] = vec2(-0.7,  0.7);
+    offsets[6] = vec2( 0.7, -0.7);
+    offsets[7] = vec2(-0.7, -0.7);
+
+    float occlusion = 0.0;
+    int samples = 0;
+    for (int i = 0; i < 8; ++i) {
+        vec2 off_px = offsets[i] * radius_px;
+        vec2 uv = center_uv + off_px * inv_tex_size;
+        if (uv.x < 0.001 || uv.y < 0.001 || uv.x > 0.999 || uv.y > 0.999)
+            continue;
+        float sd = sample_depth(uv);
+        if (is_background(sd))
+            continue;
+        samples += 1;
+        vec3 v = vec3(off_px.x * mm_per_px, off_px.y * mm_per_px, sd - depth_c);
+        if (dot(normal, v) >= 0.0)
+            continue;
+        float diff = depth_c - sd;
+        if (diff <= 0.0 || diff > disocclude_mm)
+            continue;
+        float dist = length(v);
+        float depth_w = 1.0 - diff / disocclude_mm;
+        float dist_w = 1.0 - clamp(dist / (radius_mm * 2.2), 0.0, 1.0);
+        occlusion += depth_w * dist_w;
+    }
+    if (samples == 0)
+        return 0.0;
+    return occlusion / float(samples);
+}
+
+void main()
+{
+    vec3 base = texture(color_texture, tex_coord).rgb;
+    float depth_c = sample_depth(tex_coord);
+    if (is_background(depth_c)) {
+        frag_color = vec4(base, 1.0);
+        return;
+    }
+    float mm_per_px = (px_per_mm > 1e-4) ? (1.0 / px_per_mm) : 0.25;
+    float d_x = sample_depth(tex_coord + vec2(inv_tex_size.x, 0.0));
+    float d_y = sample_depth(tex_coord + vec2(0.0, inv_tex_size.y));
+    if (is_background(d_x) || is_background(d_y)) {
+        frag_color = vec4(base, 1.0);
+        return;
+    }
+    vec3 normal = cross(vec3(mm_per_px, 0.0, d_x - depth_c),
+                        vec3(0.0, mm_per_px, d_y - depth_c));
+    float nlen = length(normal);
+    if (nlen < 1e-6) {
+        frag_color = vec4(base, 1.0);
+        return;
+    }
+    normal /= nlen;
+    float bead_ao    = accumulate_scale(tex_coord, depth_c, normal, 0.40, 0.28, mm_per_px);
+    float feature_ao = accumulate_scale(tex_coord, depth_c, normal, 6.0,  4.0,  mm_per_px);
+    float cavity_ao  = accumulate_scale(tex_coord, depth_c, normal, 22.0, 14.0, mm_per_px);
+    float occlusion = bead_ao * 0.40 + feature_ao * 0.35 + cavity_ao * 0.25;
+    float bead_px = 0.40 / mm_per_px;
+    float resolve = clamp(bead_px / 2.0, 0.35, 1.0);
+    float ao = 1.0 - occlusion * clamp(ao_intensity, 0.0, 1.0) * 1.25 * resolve;
+    ao = clamp(ao, 0.42, 1.0);
+    frag_color = vec4(base * ao, 1.0);
+}
+)";
+
+inline GLuint compile_shader_program(const char* name, const char* vs, const char* fs)
+{
+    auto compile_stage = [&](GLenum type, const char* src) {
+        const GLuint id = glCreateShader(type);
+        glShaderSource(id, 1, &src, nullptr);
+        glCompileShader(id);
+        GLint ok = GL_FALSE;
+        glGetShaderiv(id, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[4096];
+            GLsizei len = 0;
+            glGetShaderInfoLog(id, sizeof(log), &len, log);
+            glDeleteShader(id);
+            throw std::runtime_error(std::string(type == GL_VERTEX_SHADER ? "vertex " : "fragment ") +
+                                     name + ": " + log);
+        }
+        return id;
+    };
+
+    const GLuint vs_id = compile_stage(GL_VERTEX_SHADER, vs);
+    const GLuint fs_id = compile_stage(GL_FRAGMENT_SHADER, fs);
+    const GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs_id);
+    glAttachShader(prog, fs_id);
+    glBindAttribLocation(prog, 0, "v_position");
+    glLinkProgram(prog);
+    GLint ok = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    glDeleteShader(vs_id);
+    glDeleteShader(fs_id);
+    if (!ok) {
+        char log[4096];
+        GLsizei len = 0;
+        glGetProgramInfoLog(prog, sizeof(log), &len, log);
+        glDeleteProgram(prog);
+        throw std::runtime_error(std::string("link ") + name + ": " + log);
+    }
+    return prog;
+}
+
+inline void apply_toolpath_ssao(GLuint color_tex, GLuint depth_tex, GLuint out_tex,
+                                int width, int height, float z_near, float z_far,
+                                bool ortho, float px_per_mm, float ao_intensity,
+                                float ao_radius_mm = 1.5f, float ao_bias_mm = 0.05f,
+                                float ao_max_depth_mm = 2.0f)
+{
+    const GLuint prog = compile_shader_program("toolpath_ssao", Toolpath_SSAO_Vertex_Shader,
+                                               Toolpath_SSAO_Fragment_Shader);
+
+    GLuint fbo = 0;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out_tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glDeleteProgram(prog);
+        glDeleteFramebuffers(1, &fbo);
+        throw std::runtime_error("SSAO FBO incomplete");
+    }
+
+    const float quad[] = { -1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f };
+    GLuint vao = 0;
+    GLuint vbo = 0;
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(1, &vbo);
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, color_tex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, depth_tex);
+    glUniform1i(glGetUniformLocation(prog, "color_texture"), 0);
+    glUniform1i(glGetUniformLocation(prog, "depth_texture"), 1);
+    glUniform2f(glGetUniformLocation(prog, "inv_tex_size"), 1.f / float(width), 1.f / float(height));
+    glUniform1f(glGetUniformLocation(prog, "z_near"), z_near);
+    glUniform1f(glGetUniformLocation(prog, "z_far"), z_far);
+    glUniform1f(glGetUniformLocation(prog, "ao_intensity"), ao_intensity);
+    glUniform1f(glGetUniformLocation(prog, "ao_radius_mm"), ao_radius_mm);
+    glUniform1f(glGetUniformLocation(prog, "ao_bias_mm"), ao_bias_mm);
+    glUniform1f(glGetUniformLocation(prog, "ao_max_depth_mm"), ao_max_depth_mm);
+    glUniform1i(glGetUniformLocation(prog, "is_ortho"), ortho ? 1 : 0);
+    glUniform1f(glGetUniformLocation(prog, "px_per_mm"), px_per_mm);
+
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glUseProgram(0);
+    glBindVertexArray(0);
+    glEnable(GL_DEPTH_TEST);
+
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteProgram(prog);
+}
+
 inline bool write_png_rgba(const std::filesystem::path& path, int width, int height, const std::vector<uint8_t>& rgba)
 {
     FILE* fp = nullptr;
@@ -334,6 +556,7 @@ struct RenderOptions
     int   max_chunk_vertices = 8;    // libvgcode / app default
     bool  tight_proxy        = true;
     bool  individual_edge_sdf = false;
+    bool  skinny_chunk_sdf  = false;
     bool  inner_core_depth_guard = true;
     float lod_min_bead_px    = 0.f;  // 0 = LOD off
     float px_per_mm          = 0.f;  // 0 = unset (ortho derives it automatically)
@@ -344,11 +567,20 @@ struct RenderOptions
     bool  debug_chunk_tint   = false;
     bool  show_retractions   = false;
     bool  show_extrusions    = true;
+    // Matches GLCanvas3D toolpath SSAO post-process (simple contact AO).
+    bool  ssao_enabled       = false;
+    float ssao_intensity     = 0.65f;
+    float ssao_radius_mm     = 1.50f;
+    float ssao_bias_mm       = 0.05f;
+    float ssao_max_depth_mm  = 2.00f;
     // Zero means all layers. Otherwise render this contiguous range, as the
     // preview layer slider does. Keeping this in the common render path makes
     // production G-code scenes exercise the same visibility code as the app.
     size_t visible_layer_first = 0;
     size_t visible_layer_count = 0;
+    // Renders via Viewer::render_fast_preview (unshaded-mesh interactive
+    // stand-in) instead of the normal SDF raymarch. Desktop only.
+    bool  fast_preview       = false;
 };
 
 inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData& path_data,
@@ -371,6 +603,7 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.max_chunk_vertices = opts.max_chunk_vertices;
     er.tight_proxy        = opts.tight_proxy;
     er.individual_edge_sdf = opts.individual_edge_sdf;
+    er.skinny_chunk_sdf   = opts.skinny_chunk_sdf;
     er.inner_core_depth_guard = opts.inner_core_depth_guard;
     er.cross_section      = opts.cross_section;
     er.overlap            = opts.overlap;
@@ -404,19 +637,36 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
 
     GLuint fbo = 0;
     GLuint color_tex = 0;
+    GLuint depth_tex = 0;
     GLuint depth_rb = 0;
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 
     glGenTextures(1, &color_tex);
     glBindTexture(GL_TEXTURE_2D, color_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
 
-    glGenRenderbuffers(1, &depth_rb);
-    glBindRenderbuffer(GL_RENDERBUFFER, depth_rb);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_rb);
+    const bool use_ssao = opts.ssao_enabled;
+    if (use_ssao) {
+        glGenTextures(1, &depth_tex);
+        glBindTexture(GL_TEXTURE_2D, depth_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, width, height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth_tex, 0);
+    } else {
+        glGenRenderbuffers(1, &depth_rb);
+        glBindRenderbuffer(GL_RENDERBUFFER, depth_rb);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth_rb);
+    }
 
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         throw std::runtime_error("FBO incomplete");
@@ -430,18 +680,51 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     const libvgcode::Vec3 ext = bbox_extent(viewer.get_extrusion_bounding_box());
     const float span = std::max({ ext[0], ext[1], ext[2], 1.f });
     const float aspect = static_cast<float>(width) / height;
+    const float z_near = 0.05f;
+    const float z_far = span * 20.f;
     const libvgcode::Mat4x4 proj = opts.ortho
-        ? orthographic(opts.ortho_half_h * aspect, opts.ortho_half_h, 0.05f, span * 20.f)
-        : perspective(libvgcode::PI * 0.12f, aspect, 0.05f, span * 20.f);
+        ? orthographic(opts.ortho_half_h * aspect, opts.ortho_half_h, z_near, z_far)
+        : perspective(libvgcode::PI * 0.12f, aspect, z_near, z_far);
 
-    viewer.render(view, proj);
+    if (opts.fast_preview)
+        viewer.render_fast_preview(view, proj);
+    else
+        viewer.render(view, proj);
     glFinish();
+
+    GLuint read_tex = color_tex;
+    GLuint ssao_tex = 0;
+    if (use_ssao) {
+        float px_per_mm = opts.px_per_mm;
+        if (px_per_mm <= 0.f) {
+            if (opts.ortho)
+                px_per_mm = static_cast<float>(height) / (2.f * opts.ortho_half_h);
+            else
+                px_per_mm = static_cast<float>(height) / std::max(span, 1.f);
+        }
+        glGenTextures(1, &ssao_tex);
+        glBindTexture(GL_TEXTURE_2D, ssao_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        apply_toolpath_ssao(color_tex, depth_tex, ssao_tex, width, height, z_near, z_far,
+                            opts.ortho, px_per_mm, opts.ssao_intensity,
+                            opts.ssao_radius_mm, opts.ssao_bias_mm, opts.ssao_max_depth_mm);
+        read_tex = ssao_tex;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, read_tex, 0);
+    }
 
     std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
     glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDeleteRenderbuffers(1, &depth_rb);
+    if (depth_rb != 0)
+        glDeleteRenderbuffers(1, &depth_rb);
+    if (depth_tex != 0)
+        glDeleteTextures(1, &depth_tex);
+    if (ssao_tex != 0)
+        glDeleteTextures(1, &ssao_tex);
     glDeleteTextures(1, &color_tex);
     glDeleteFramebuffers(1, &fbo);
 
@@ -489,6 +772,34 @@ inline void render_retract_marker_preview(const std::filesystem::path& output_pa
     opts.height = height;
     opts.show_retractions = true;
     render_preview_png(output_path, path, eye, center, opts);
+}
+
+// Renders the same gentle-arc scene and camera twice, once through the
+// normal SDF raymarch and once through Viewer::render_fast_preview, so the
+// two PNGs can be eyeballed side by side. There is no pixel-equivalence
+// assertion here -- the fast preview is a deliberately cheaper approximation
+// (conservative diamond core, flat shading), not expected to match exactly.
+inline void render_fast_preview_scene(const std::filesystem::path& full_output_path,
+                                      const std::filesystem::path& fast_output_path,
+                                      int width = 960, int height = 720)
+{
+    const libvgcode::GCodeInputData path = make_gentle_arc_path(12);
+    const libvgcode::PathVertex& mid_v = path.vertices[path.vertices.size() / 2];
+    const libvgcode::Vec3 center = { mid_v.position[0], mid_v.position[1], extrusion_render_z(mid_v) };
+    const libvgcode::Vec3 radial = normalize({ mid_v.position[0], mid_v.position[1], 0.f });
+    const float bead = std::max(0.5f * mid_v.width, 0.5f * mid_v.height);
+    const libvgcode::Vec3 eye = {
+        center[0] + radial[0] * bead * 7.f,
+        center[1] + radial[1] * bead * 7.f,
+        center[2] + bead * 3.f,
+    };
+
+    RenderOptions opts;
+    opts.width = width;
+    opts.height = height;
+    render_preview_png(full_output_path, path, eye, center, opts);
+    opts.fast_preview = true;
+    render_preview_png(fast_output_path, path, eye, center, opts);
 }
 
 inline void verify_retract_marker_visibility()
@@ -626,9 +937,21 @@ inline void verify_chunk_debug_inspector()
         throw std::runtime_error("individual-edge SDF metadata is incorrect");
     }
 
+    settings.individual_edge_sdf = false;
+    settings.skinny_chunk_sdf = true;
+    viewer.set_extrusion_render_settings(settings);
+    libvgcode::ExtrusionChunkDebugInfo skinny;
+    if (!viewer.get_extrusion_chunk_debug_info(6, skinny) ||
+        skinny.source_edges[0] > 6 || skinny.source_edges[1] < 6 ||
+        skinny.core_vertex_count < 2 || skinny.sdf_vertex_count != skinny.core_vertex_count ||
+        skinny.tight_proxy_count != skinny.core_vertex_count - 1 || skinny.coalesced_straight_run) {
+        viewer.shutdown();
+        throw std::runtime_error("skinny chunk SDF metadata is incorrect");
+    }
+
     // This is the exact ID consumed by the renderer's diagnostics uniform;
     // clearing it must also be a valid public call.
-    viewer.set_debug_highlighted_chunk(individual.render_start);
+    viewer.set_debug_highlighted_chunk(skinny.render_start);
     viewer.set_debug_highlighted_chunk(size_t(-1));
     viewer.shutdown();
 }
@@ -656,6 +979,55 @@ inline ImageDifference compare_inner_core_depth_to_baseline()
     const std::vector<uint8_t> baseline = render_preview_rgba(path, eye, center, opts);
     opts.inner_core_depth_guard = true;
     return compare_rgba(baseline, render_preview_rgba(path, eye, center, opts));
+}
+
+// Dumps baseline.png (guard off), guarded.png (guard on), and a red-on-black
+// diff.png highlighting every differing pixel, using the exact scene/camera
+// from compare_inner_core_depth_to_baseline. For visually inspecting *where*
+// a containment violation shows up, not just how many pixels it covers.
+inline void dump_inner_core_depth_diff(const std::filesystem::path& output_dir)
+{
+    const libvgcode::GCodeInputData path = make_dense_block_path(18, 18.f, 0.32f, 0.2f, 24);
+    RenderOptions opts;
+    opts.width = 960;
+    opts.height = 720;
+    opts.max_chunk_vertices = 8;
+    opts.tight_proxy = true;
+    opts.cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
+    const libvgcode::Vec3 center = { 0.f, 0.f, 1.8f };
+    const libvgcode::Vec3 eye = { 13.f, -16.f, 18.f };
+
+    opts.inner_core_depth_guard = false;
+    const std::vector<uint8_t> baseline = render_preview_rgba(path, eye, center, opts);
+    opts.inner_core_depth_guard = true;
+    const std::vector<uint8_t> guarded = render_preview_rgba(path, eye, center, opts);
+
+    std::vector<uint8_t> diff(baseline.size(), 0);
+    size_t changed = 0;
+    for (size_t i = 0; i < baseline.size(); i += 4) {
+        bool differs = false;
+        for (size_t c = 0; c < 3; ++c) {
+            if (std::abs(int(baseline[i + c]) - int(guarded[i + c])) > 2)
+                differs = true;
+        }
+        if (differs) {
+            diff[i] = 255;
+            diff[i + 1] = 0;
+            diff[i + 2] = 0;
+            diff[i + 3] = 255;
+            ++changed;
+        } else {
+            diff[i] = baseline[i] / 4;
+            diff[i + 1] = baseline[i + 1] / 4;
+            diff[i + 2] = baseline[i + 2] / 4;
+            diff[i + 3] = 255;
+        }
+    }
+
+    write_png_rgba(output_dir / "inner_core_baseline.png", opts.width, opts.height, baseline);
+    write_png_rgba(output_dir / "inner_core_guarded.png", opts.width, opts.height, guarded);
+    write_png_rgba(output_dir / "inner_core_diff.png", opts.width, opts.height, diff);
+    std::printf("changed pixels: %zu\n", changed);
 }
 
 // Mean luminance of pixels brighter than the clear color — coverage-sensitive,
@@ -1507,6 +1879,7 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
     er.max_chunk_vertices = opts.max_chunk_vertices;
     er.tight_proxy        = opts.tight_proxy;
     er.individual_edge_sdf = opts.individual_edge_sdf;
+    er.skinny_chunk_sdf   = opts.skinny_chunk_sdf;
     er.inner_core_depth_guard = opts.inner_core_depth_guard;
     er.cross_section      = opts.cross_section;
     er.overlap            = opts.overlap;
@@ -1738,7 +2111,8 @@ inline void run_profile_extreme(int layers = 150, float spacing = 0.45f, int ray
 inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float close_half_h = 3.f,
                                 float offset_x = 0.f, float offset_y = 0.f, bool layer_scaling = false,
                                 int fragment_profile_mode = 0, int max_chunk_vertices = 8, bool tight_proxy = false,
-                                bool inner_core_depth_guard = true, bool individual_edge_sdf = false)
+                                bool inner_core_depth_guard = true, bool individual_edge_sdf = false,
+                                bool skinny_chunk_sdf = false)
 {
     const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
     const GCodeSceneBounds scene = get_gcode_scene_bounds(path);
@@ -1753,6 +2127,7 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
     opts.tight_proxy = tight_proxy;
     opts.inner_core_depth_guard = inner_core_depth_guard;
     opts.individual_edge_sdf = individual_edge_sdf;
+    opts.skinny_chunk_sdf = skinny_chunk_sdf;
     opts.cross_section  = libvgcode::EExtrusionCrossSection::Squeeze;
 
     // Official real-G-code benchmark view: a 2x zoomed oblique whole-part
@@ -1774,8 +2149,8 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
         opts.px_per_mm = static_cast<float>(opts.height) / scene.diagonal;
         const double ms = benchmark_scene_ms(path, whole_eye, scene.center, opts, "extrusion_preview_gcode_bench_whole.png",
                                              nullptr, 0, fragment_profile_mode);
-        std::printf("gcode bench%s: whole part %.2f ms/frame (%.1f fps)\n",
-                    individual_edge_sdf ? " individual-edge" : "",
+        const char* mode = individual_edge_sdf ? " individual-edge" : (skinny_chunk_sdf ? " skinny-chunk" : "");
+        std::printf("gcode bench%s: whole part %.2f ms/frame (%.1f fps)\n", mode,
                     ms, ms > 0.0 ? 1000.0 / ms : 0.0);
     }
 
@@ -1788,8 +2163,8 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
         opts.ortho_half_h = close_half_h;
         const double ms = benchmark_scene_ms(path, close_eye, close_center, opts, "extrusion_preview_gcode_bench_close.png",
                                              nullptr, 0, fragment_profile_mode);
-        std::printf("gcode bench%s: close zoom (half_h=%.1fmm) %.2f ms/frame (%.1f fps)\n",
-                    individual_edge_sdf ? " individual-edge" : "", close_half_h,
+        const char* mode = individual_edge_sdf ? " individual-edge" : (skinny_chunk_sdf ? " skinny-chunk" : "");
+        std::printf("gcode bench%s: close zoom (half_h=%.1fmm) %.2f ms/frame (%.1f fps)\n", mode, close_half_h,
                     ms, ms > 0.0 ? 1000.0 / ms : 0.0);
     }
 
@@ -1880,7 +2255,8 @@ inline void run_gcode_frame_breakdown(const std::filesystem::path& gcode_path, i
 // complete isometric model.
 inline void render_benchy_scene_set(const std::filesystem::path& gcode_path,
                                     const std::filesystem::path& output_dir,
-                                    bool individual_edge_sdf = false)
+                                    bool individual_edge_sdf = false,
+                                    bool skinny_chunk_sdf = true)
 {
     const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
     const GCodeSceneBounds scene = get_gcode_scene_bounds(path);
@@ -1892,6 +2268,12 @@ inline void render_benchy_scene_set(const std::filesystem::path& gcode_path,
     opts.width = 1920;
     opts.height = 1080;
     opts.individual_edge_sdf = individual_edge_sdf;
+    opts.skinny_chunk_sdf = skinny_chunk_sdf && !individual_edge_sdf;
+    opts.ssao_enabled = true;
+    opts.ssao_intensity = 0.65f;
+    opts.ssao_radius_mm = 1.50f;
+    opts.ssao_bias_mm = 0.05f;
+    opts.ssao_max_depth_mm = 2.00f;
 
     const libvgcode::Vec3 top_center = { scene.center[0], scene.center[1], scene.max[2] };
     const libvgcode::Vec3 top_eye = { top_center[0], top_center[1] + 0.001f, top_center[2] + 0.5f * scene.diagonal };
@@ -1933,8 +2315,9 @@ inline void render_benchy_scene_set(const std::filesystem::path& gcode_path,
     opts.visible_layer_count = 0;
     render_preview_png(output_dir / "benchy_isometric_all_layers.png", path, whole_eye, scene.center, opts);
 
-    std::printf("Wrote %s Benchy scene set to %s (1, %zu, %zu, and all %zu layers)\n",
-                individual_edge_sdf ? "individual-edge SDF" : "parent-chunk SDF",
+    const char* mode_name = individual_edge_sdf ? "individual-edge SDF" :
+        (skinny_chunk_sdf ? "skinny-chunk SDF" : "parent-chunk SDF");
+    std::printf("Wrote %s Benchy scene set to %s (1, %zu, %zu, and all %zu layers)\n", mode_name,
                 output_dir.string().c_str(), close_layers, side_layers, scene.layer_count);
 }
 

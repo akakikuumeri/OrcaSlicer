@@ -116,9 +116,13 @@ struct ExtrusionRenderSettings
     // Screen-space LOD: when estimated bead width in pixels is below this, use a
     // cheaper raymarch (fewer steps). 0 = disabled. Does not drop shading.
     float lod_min_bead_px{ 0.0f };
-    // Screen-space ambient occlusion (preview post-process)
+    // Screen-space ambient occlusion (preview post-process).
+    // Simple single-scale contact AO — tweak radius/bias/max_depth to taste.
     bool  ssao_enabled{ false };
-    float ssao_intensity{ 0.55f };
+    float ssao_intensity{ 0.65f };   // darkening amount
+    float ssao_radius_mm{ 1.50f };   // sample ring in world mm
+    float ssao_bias_mm{ 0.05f };     // ignore depth diffs smaller than this (flat noise)
+    float ssao_max_depth_mm{ 2.00f }; // ignore diffs larger than this (other surfaces)
     // Debug: darken every second parent polyline chunk so chunk boundaries
     // (and the effect of Max chunk vertices) are visible on screen. Tight
     // proxies belonging to one parent receive the same tint.
@@ -130,11 +134,31 @@ struct ExtrusionRenderSettings
     // and a snug proxy with a fixed 0.2 mm end overlap. Hardware depth chooses
     // the visible union instead of a parent polyline SDF sharing its surface.
     bool  individual_edge_sdf{ false };
+    // Merge gentle, non-collinear G1s into a parent SDF only while their
+    // physical centreline fits a 2 mm strip, then submit one chunk proxy and
+    // let depth resolve between those skinny strips.
+    bool  skinny_chunk_sdf{ true };
+    // Desktop preview only: while the camera is moving (or a just-started
+    // full-quality frame hasn't finished yet), draw the cheap unshaded-mesh
+    // fast preview instead of the SDF raymarch, and resolve to the real
+    // raymarched frame in the background as soon as the GPU is free and the
+    // camera has stopped moving.
+    bool  fast_preview_while_moving{ true };
     // Desktop only: populate a cheap old-preview-style inner diamond depth
     // map, then use it to reject fully hidden detailed-bead proxy fragments.
     // The diamonds are deliberately shrunken inside the SDF bead, so this
     // changes work only, never the rendered surface.
     bool  inner_core_depth_guard{ true };
+    // Debug overlays: draw the live proxy meshes as wireframes on top of the
+    // normal SDF result. Conservative = inner-core depth diamonds; bounding =
+    // the AABB / oriented boxes the SDF path rasterizes; vanilla = the
+    // 0.35× fast-preview diamonds used while the camera moves.
+    bool  debug_wireframe_conservative{ false };
+    bool  debug_wireframe_bounding{ false };
+    bool  debug_wireframe_vanilla{ false };
+    // When true, skip the SDF raymarch colour pass so proxy wireframe overlays
+    // are unobstructed. Bounding/conserv/vanilla lines also draw without depth.
+    bool  debug_hide_raytraced{ false };
 };
 
 // GPU timings for one or more consecutive depth buckets. The explicit profiler

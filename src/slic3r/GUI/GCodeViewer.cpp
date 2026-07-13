@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <cstring>
 
 
 namespace Slic3r {
@@ -1551,6 +1552,17 @@ void GCodeViewer::reset()
 
     m_viewer.reset();
 
+    if (m_interactive_preview.fence != nullptr)
+        glsafe(::glDeleteSync(static_cast<GLsync>(m_interactive_preview.fence)));
+    if (m_interactive_preview.framebuffer != 0)
+        glsafe(::glDeleteFramebuffers(1, &m_interactive_preview.framebuffer));
+    if (m_interactive_preview.color_texture != 0)
+        glsafe(::glDeleteTextures(1, &m_interactive_preview.color_texture));
+    if (m_interactive_preview.depth_texture != 0)
+        glsafe(::glDeleteTextures(1, &m_interactive_preview.depth_texture));
+    m_interactive_preview = {};
+    ++m_toolpath_content_serial;
+
     m_paths_bounding_box = BoundingBoxf3();
     m_max_bounding_box = BoundingBoxf3();
     m_max_print_height = 0.0f;
@@ -1579,7 +1591,18 @@ void GCodeViewer::render(int canvas_width, int canvas_height, int right_margin)
     if (m_viewer.get_extrusion_roles().empty())
         return;
 
-    render_toolpaths();
+    const libvgcode::ExtrusionRenderSettings& extrusion = m_viewer.get_extrusion_render_settings();
+    if (extrusion.skinny_chunk_sdf && extrusion.fast_preview_while_moving)
+        render_interactive_toolpaths(canvas_width, canvas_height);
+    else {
+        if (m_interactive_preview.fence != nullptr) {
+            glsafe(::glDeleteSync(static_cast<GLsync>(m_interactive_preview.fence)));
+            m_interactive_preview.fence = nullptr;
+        }
+        m_interactive_preview.has_camera = false;
+        m_interactive_preview.settled_shown = false;
+        render_toolpaths();
+    }
 
     float legend_height = 0.0f;
     render_legend(legend_height, canvas_width, canvas_height, right_margin);
@@ -2473,6 +2496,228 @@ void GCodeViewer::render_toolpaths()
         imgui.end();
     }
 #endif // ENABLE_NEW_GCODE_VIEWER_DEBUG
+}
+
+void GCodeViewer::render_toolpaths_fast_preview()
+{
+    const Camera& camera = wxGetApp().plater()->get_camera();
+    const libvgcode::Mat4x4 view = libvgcode::convert(static_cast<Matrix4f>(camera.get_view_matrix().matrix().cast<float>()));
+    const libvgcode::Mat4x4 projection = libvgcode::convert(static_cast<Matrix4f>(camera.get_projection_matrix().matrix().cast<float>()));
+    m_viewer.render_fast_preview(view, projection);
+}
+
+void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_height)
+{
+    // Resolution was never the cost here: the raymarch setup/march itself is
+    // what a camera drag can't keep up with. So instead of a resolution
+    // ladder, every frame shows something immediately (the cheap unshaded
+    // diamond-mesh preview, see render_toolpaths_fast_preview) while a real
+    // raymarched frame is prepared off-screen in the background. It is
+    // presented the moment it is both finished and still matches the current
+    // camera; a camera move before then abandons it (its GPU work still
+    // finishes, harmlessly unused) rather than blocking on it. At most one
+    // background frame is ever in flight, so a fast continuous drag cannot
+    // pile up unbounded GPU work -- it just keeps showing the cheap preview
+    // until the camera holds still long enough for one attempt to land.
+    InteractivePreview& ip = m_interactive_preview;
+    const Camera& camera = wxGetApp().plater()->get_camera();
+    std::array<float, 32> cam{};
+    const Matrix4f view = camera.get_view_matrix().matrix().cast<float>();
+    const Matrix4f projection = camera.get_projection_matrix().matrix().cast<float>();
+    for (int i = 0; i < 16; ++i) {
+        cam[i] = view.data()[i];
+        cam[16 + i] = projection.data()[i];
+    }
+
+    // Only true mouse-drag camera moves use the diamond stand-in. Post-slice
+    // Preview entry, layout/resizes, and zoom-to-plate also change the camera
+    // matrices; treating those as "moves" left the first Preview visit stuck
+    // on the mid-drag mesh (and a thrashing background SDF) until the user
+    // switched away and back.
+    //
+    // When idle, blit a cached full-quality frame instead of re-raymarching.
+    // Preview's idle loop often keeps the canvas dirty (notifications/ImGui);
+    // without this cache every paint re-ran the SDF and the UI sat at ~3 fps.
+    //
+    // Never enter the diamond/async path until a full-quality frame has been
+    // shown for the current content. That keeps the first post-slice Preview
+    // paint on the synchronous SDF path even if mouse state is briefly wrong
+    // during the tab switch.
+    GLCanvas3D* canvas = wxGetApp().plater()->get_preview_canvas3D();
+    const bool user_dragging = canvas != nullptr && canvas->is_mouse_dragging();
+    const bool allow_fast_preview = user_dragging && ip.settled_shown && ip.has_camera;
+    const auto camera_matches = [&](const std::array<float, 32>& other) {
+        for (size_t i = 0; i < cam.size(); ++i) {
+            if (std::abs(cam[i] - other[i]) > 1.0e-5f)
+                return false;
+        }
+        return true;
+    };
+    const auto ensure_settled_fbo = [&]() {
+        if (ip.framebuffer == 0) {
+            glsafe(::glGenFramebuffers(1, &ip.framebuffer));
+            glsafe(::glGenTextures(1, &ip.color_texture));
+            glsafe(::glGenTextures(1, &ip.depth_texture));
+        }
+        if (ip.width != canvas_width || ip.height != canvas_height) {
+            glsafe(::glBindTexture(GL_TEXTURE_2D, ip.color_texture));
+            glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, canvas_width, canvas_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
+            glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+            glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+            glsafe(::glBindTexture(GL_TEXTURE_2D, ip.depth_texture));
+            glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, canvas_width, canvas_height, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr));
+            glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+            glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+            glsafe(::glBindFramebuffer(GL_FRAMEBUFFER, ip.framebuffer));
+            glsafe(::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ip.color_texture, 0));
+            glsafe(::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, ip.depth_texture, 0));
+            assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+            ip.width = canvas_width;
+            ip.height = canvas_height;
+            ip.settled_shown = false;
+        }
+    };
+    const auto blit_settled_to_main = [&]() {
+        GLint draw_fbo = 0;
+        glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
+        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, ip.framebuffer));
+        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
+        glsafe(::glBlitFramebuffer(0, 0, ip.width, ip.height, 0, 0, canvas_width, canvas_height,
+                                   GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
+    };
+    const auto capture_main_to_settled = [&]() {
+        ensure_settled_fbo();
+        GLint draw_fbo = 0;
+        glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
+        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
+        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ip.framebuffer));
+        glsafe(::glBlitFramebuffer(0, 0, canvas_width, canvas_height, 0, 0, canvas_width, canvas_height,
+                                   GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
+        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
+    };
+
+    if (!allow_fast_preview) {
+        if (ip.fence != nullptr) {
+            glsafe(::glDeleteSync(static_cast<GLsync>(ip.fence)));
+            ip.fence = nullptr;
+        }
+
+        const libvgcode::Interval visible_range = m_viewer.get_view_visible_range();
+        const libvgcode::EViewType view_type = m_viewer.get_view_type();
+        const libvgcode::ExtrusionRenderSettings& er = m_viewer.get_extrusion_render_settings();
+        // Debug overlays/hide must never blit a pre-toggle cache: the legend
+        // applies those flags after this pass, and a stale blit looks like the
+        // toggle "cancelled". Live-draw while any debug view is on.
+        const bool debug_proxy_view = er.debug_hide_raytraced ||
+            er.debug_wireframe_conservative || er.debug_wireframe_bounding ||
+            er.debug_wireframe_vanilla;
+        const bool cache_valid = !debug_proxy_view && ip.settled_shown && ip.framebuffer != 0 &&
+            ip.width == canvas_width && ip.height == canvas_height &&
+            ip.has_camera && camera_matches(ip.camera) &&
+            ip.settled_visible_range == visible_range &&
+            ip.settled_view_type == view_type &&
+            ip.settled_content_serial == m_toolpath_content_serial &&
+            // Settings that affect pixels: any mismatch forces a rebuild.
+            std::memcmp(&ip.settled_settings, &er, sizeof(er)) == 0;
+
+        if (cache_valid) {
+            blit_settled_to_main();
+            return;
+        }
+
+        render_toolpaths();
+        if (!debug_proxy_view) {
+            capture_main_to_settled();
+            ip.settled_shown = true;
+            ip.settled_visible_range = visible_range;
+            ip.settled_view_type = view_type;
+            ip.settled_settings = er;
+            ip.settled_content_serial = m_toolpath_content_serial;
+        } else {
+            ip.settled_shown = false;
+        }
+        ip.has_camera = true;
+        ip.camera = cam;
+        return;
+    }
+
+    bool camera_moved = !ip.has_camera;
+    for (size_t i = 0; !camera_moved && i < cam.size(); ++i)
+        camera_moved = std::abs(cam[i] - ip.camera[i]) > 1.0e-5f;
+    ip.has_camera = true;
+    if (camera_moved)
+        ip.settled_shown = false;
+
+    GLsync fence = static_cast<GLsync>(ip.fence);
+
+    // Steady state during an active drag pause: prefer the cached frame.
+    if (!camera_moved && fence == nullptr && ip.settled_shown &&
+        ip.framebuffer != 0 && ip.width == canvas_width && ip.height == canvas_height &&
+        camera_matches(ip.camera)) {
+        blit_settled_to_main();
+        ip.camera = cam;
+        return;
+    }
+
+    bool presented_full_frame = false;
+    if (fence != nullptr) {
+        const GLenum wait_result = ::glClientWaitSync(fence, 0, 0);
+        if (wait_result == GL_ALREADY_SIGNALED || wait_result == GL_CONDITION_SATISFIED) {
+            bool stale = ip.pending_content_serial != m_toolpath_content_serial;
+            for (size_t i = 0; !stale && i < cam.size(); ++i)
+                stale = std::abs(cam[i] - ip.pending_camera[i]) > 1.0e-5f;
+            if (!stale) {
+                blit_settled_to_main();
+                presented_full_frame = true;
+                ip.settled_shown = true;
+                ip.camera = cam;
+                ip.settled_visible_range = m_viewer.get_view_visible_range();
+                ip.settled_view_type = m_viewer.get_view_type();
+                ip.settled_settings = m_viewer.get_extrusion_render_settings();
+                ip.settled_content_serial = ip.pending_content_serial;
+            }
+            glsafe(::glDeleteSync(fence));
+            ip.fence = nullptr;
+            fence = nullptr;
+        }
+    }
+
+    if (!presented_full_frame)
+        render_toolpaths_fast_preview();
+
+    if (fence == nullptr && (camera_moved || !ip.settled_shown)) {
+        // Nothing in flight: (re)start the background full-quality render
+        // for the current camera. On a move this discards no extra work --
+        // the previous attempt, if any, was already consumed above.
+        ensure_settled_fbo();
+
+        GLint draw_fbo = 0;
+        GLint viewport[4] = { 0, 0, canvas_width, canvas_height };
+        glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
+        glsafe(::glGetIntegerv(GL_VIEWPORT, viewport));
+        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
+        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ip.framebuffer));
+        glsafe(::glBlitFramebuffer(0, 0, canvas_width, canvas_height, 0, 0, canvas_width, canvas_height,
+                                   GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+        glsafe(::glViewport(0, 0, canvas_width, canvas_height));
+        render_toolpaths();
+
+        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
+        glsafe(::glViewport(viewport[0], viewport[1], viewport[2], viewport[3]));
+        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
+
+        ip.fence = ::glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        ip.pending_camera = cam;
+        ip.pending_content_serial = m_toolpath_content_serial;
+    }
+
+    ip.camera = cam;
+    if (ip.fence != nullptr && canvas != nullptr) {
+        canvas->set_as_dirty();
+        canvas->request_extra_frame();
+    }
 }
 
 void GCodeViewer::render_tight_proxy_debug()
@@ -3798,6 +4043,7 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 case 5: break_cause = "polyline boundary"; break;
                 case 6: break_cause = "move-type change"; break;
                 case 7: break_cause = "extrusion-role change"; break;
+                case 8: break_cause = "exceeds 2 mm skinny strip"; break;
                 }
                 char chunk_details[320];
                 snprintf(chunk_details, sizeof(chunk_details),
@@ -3820,7 +4066,49 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             if (imgui.slider_float(into_u8(_u8L("SSAO intensity")).c_str(), &ssao_intensity, 0.0f, 1.0f, "%.2f"))
                 changed = true;
             er.ssao_intensity = ssao_intensity;
+
+            float ssao_radius_mm = er.ssao_radius_mm;
+            if (imgui.slider_float("SSAO radius (mm)", &ssao_radius_mm, 0.1f, 30.0f, "%.2f"))
+                changed = true;
+            er.ssao_radius_mm = ssao_radius_mm;
+
+            float ssao_bias_mm = er.ssao_bias_mm;
+            if (imgui.slider_float("SSAO bias (mm)", &ssao_bias_mm, 0.0f, 1.0f, "%.3f"))
+                changed = true;
+            er.ssao_bias_mm = ssao_bias_mm;
+
+            float ssao_max_depth_mm = er.ssao_max_depth_mm;
+            if (imgui.slider_float("SSAO max depth (mm)", &ssao_max_depth_mm, 0.1f, 30.0f, "%.2f"))
+                changed = true;
+            er.ssao_max_depth_mm = ssao_max_depth_mm;
+
+            ImGuiWrapper::text("bias = ignore flat noise; max depth = nook depth cut-off");
         }
+
+        // Top-level (not nested under Chunking): toggles apply after the toolpath
+        // pass, so they need a reliable extra frame + cache bust — burying them
+        // in a TreeNode made missed frames feel like the reveal "cancelled".
+        ImGui::Separator();
+        ImGuiWrapper::text("Proxy debug");
+        bool hide_rt = er.debug_hide_raytraced;
+        if (imgui.checkbox("Reveal proxies (hide SDF)", hide_rt))
+            changed = true;
+        er.debug_hide_raytraced = hide_rt;
+        bool wf_conserv = er.debug_wireframe_conservative;
+        if (imgui.checkbox("Conservative proxies (magenta)", wf_conserv))
+            changed = true;
+        er.debug_wireframe_conservative = wf_conserv;
+        bool wf_bound = er.debug_wireframe_bounding;
+        if (imgui.checkbox("Bounding proxies (cyan)", wf_bound))
+            changed = true;
+        er.debug_wireframe_bounding = wf_bound;
+        bool wf_vanilla = er.debug_wireframe_vanilla;
+        if (imgui.checkbox("Vanilla / fast-preview diamonds (yellow)", wf_vanilla))
+            changed = true;
+        er.debug_wireframe_vanilla = wf_vanilla;
+        if (er.debug_hide_raytraced || er.debug_wireframe_conservative ||
+            er.debug_wireframe_bounding || er.debug_wireframe_vanilla)
+            ImGuiWrapper::text("Wireframes draw on top (no depth). Hide SDF to see conserv/vanilla inside the bead.");
 
         if (ImGui::TreeNode(into_u8(_u8L("Shading")).c_str())) {
             float ambient = er.ambient;
@@ -3881,23 +4169,59 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             if (er.individual_edge_sdf)
                 ImGuiWrapper::text("No chunk union: snug sides, 0.2 mm end overlap, depth resolves joins.");
 
+            bool skinny_chunk_sdf = er.skinny_chunk_sdf;
+            if (imgui.checkbox(_u8L("Skinny merged SDF chunks"), skinny_chunk_sdf))
+                changed = true;
+            er.skinny_chunk_sdf = skinny_chunk_sdf;
+            if (er.skinny_chunk_sdf)
+                ImGuiWrapper::text("Gentle paths merge within a 2 mm strip; one chunk SDF draw, depth resolves strips.");
+            bool fast_preview_while_moving = er.fast_preview_while_moving;
+            if (imgui.checkbox(_u8L("Fast mesh preview while moving"), fast_preview_while_moving))
+                changed = true;
+            er.fast_preview_while_moving = fast_preview_while_moving;
+
             ImGui::TreePop();
         }
 
         ImGui::PopItemWidth();
         ImGui::Unindent(window_padding);
 
-        if (changed)
+        if (changed) {
+            const libvgcode::ExtrusionRenderSettings old_er = m_viewer.get_extrusion_render_settings();
             m_viewer.set_extrusion_render_settings(er);
+            // SSAO is a canvas post-pass — it must not bust the settled SDF blit
+            // cache. Doing so forced a full raymarch on every SSAO toggle/slider
+            // nudge and made Preview feel hung until the app was killed.
+            auto sdf_key = [](libvgcode::ExtrusionRenderSettings s) {
+                s.ssao_enabled = false;
+                s.ssao_intensity = 0.0f;
+                s.ssao_radius_mm = 0.0f;
+                s.ssao_bias_mm = 0.0f;
+                s.ssao_max_depth_mm = 0.0f;
+                return s;
+            };
+            const auto old_sdf = sdf_key(old_er);
+            const auto new_sdf = sdf_key(m_viewer.get_extrusion_render_settings());
+            if (std::memcmp(&old_sdf, &new_sdf, sizeof(old_sdf)) != 0) {
+                ++m_toolpath_content_serial;
+                m_interactive_preview.settled_shown = false;
+                if (m_interactive_preview.fence != nullptr) {
+                    glsafe(::glDeleteSync(static_cast<GLsync>(m_interactive_preview.fence)));
+                    m_interactive_preview.fence = nullptr;
+                }
+            }
+        }
         if (retract_changed)
             m_viewer.set_retract_marker_settings(rm);
         if (changed || retract_changed) {
-        #if ENABLE_ENHANCED_IMGUI_SLIDER_FLOAT
+            // Always dirty the Preview canvas. Relying only on ImGui's extra-frame
+            // flag can lose the follow-up paint (FPS throttle clears it before
+            // refresh), leaving the checkbox checked over a stale toolpath blit.
             imgui.set_requires_extra_frame();
-        #else
-            wxGetApp().plater()->get_current_canvas3D()->set_as_dirty();
-            wxGetApp().plater()->get_current_canvas3D()->request_extra_frame();
-        #endif
+            if (GLCanvas3D* preview = wxGetApp().plater()->get_preview_canvas3D()) {
+                preview->set_as_dirty();
+                preview->request_extra_frame();
+            }
         }
     }
 

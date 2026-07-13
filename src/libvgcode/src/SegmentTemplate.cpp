@@ -5,6 +5,7 @@
 #include "SegmentTemplate.hpp"
 #include "OpenGLUtils.hpp"
 
+#include <cstdint>
 #include <vector>
 
 namespace libvgcode {
@@ -85,6 +86,30 @@ std::vector<float> build_unit_diamond_prism()
     return data;
 }
 
+// Instanced "spike" prism ported from the pre-raymarch libvgcode renderer.
+// Each of the 24 array elements IS a vertex_id (0-7); the vertex shader
+// expands it into the real bead cross-section, so there is no positional
+// data here at all -- just which of the 8 logical corners this draw-call
+// vertex corresponds to.
+//|     /1-------6\     |
+//|    / |       | \    |
+//|   2--0-------5--7   |
+//|    \ |       | /    |
+//|      3-------4      |
+std::vector<uint8_t> build_vanilla_tube_vertex_ids()
+{
+    return {
+        0, 1, 2, // front spike
+        0, 2, 3, // front spike
+        0, 3, 4, // right/bottom body
+        0, 4, 5, // right/bottom body
+        0, 5, 6, // left/top body
+        0, 6, 1, // left/top body
+        5, 4, 7, // back spike
+        5, 7, 6, // back spike
+    };
+}
+
 } // namespace
 
 void SegmentTemplate::init()
@@ -127,10 +152,36 @@ void SegmentTemplate::init()
 
     glsafe(glBindBuffer(GL_ARRAY_BUFFER, curr_array_buffer));
     glsafe(glBindVertexArray(curr_vertex_array));
+
+    glsafe(glBindBuffer(GL_ARRAY_BUFFER, curr_array_buffer));
+    glsafe(glBindVertexArray(curr_vertex_array));
+
+    const std::vector<uint8_t> vanilla_tube_data = build_vanilla_tube_vertex_ids();
+    m_vanilla_tube_vertex_count = static_cast<int>(vanilla_tube_data.size());
+    m_size_in_bytes_gpu += vanilla_tube_data.size() * sizeof(uint8_t);
+
+    glsafe(glGenVertexArrays(1, &m_vanilla_tube_vao_id));
+    glsafe(glBindVertexArray(m_vanilla_tube_vao_id));
+    glsafe(glGenBuffers(1, &m_vanilla_tube_vbo_id));
+    glsafe(glBindBuffer(GL_ARRAY_BUFFER, m_vanilla_tube_vbo_id));
+    glsafe(glBufferData(GL_ARRAY_BUFFER, vanilla_tube_data.size() * sizeof(uint8_t), vanilla_tube_data.data(), GL_STATIC_DRAW));
+    glsafe(glEnableVertexAttribArray(0));
+    glsafe(glVertexAttribIPointer(0, 1, GL_UNSIGNED_BYTE, 0, (const void*)0));
+
+    glsafe(glBindBuffer(GL_ARRAY_BUFFER, curr_array_buffer));
+    glsafe(glBindVertexArray(curr_vertex_array));
 }
 
 void SegmentTemplate::shutdown()
 {
+    if (m_vanilla_tube_vbo_id != 0) {
+        glsafe(glDeleteBuffers(1, &m_vanilla_tube_vbo_id));
+        m_vanilla_tube_vbo_id = 0;
+    }
+    if (m_vanilla_tube_vao_id != 0) {
+        glsafe(glDeleteVertexArrays(1, &m_vanilla_tube_vao_id));
+        m_vanilla_tube_vao_id = 0;
+    }
     if (m_diamond_vbo_id != 0) {
         glsafe(glDeleteBuffers(1, &m_diamond_vbo_id));
         m_diamond_vbo_id = 0;
@@ -151,6 +202,7 @@ void SegmentTemplate::shutdown()
     m_size_in_bytes_gpu = 0;
     m_vertex_count = 0;
     m_diamond_vertex_count = 0;
+    m_vanilla_tube_vertex_count = 0;
 }
 
 void SegmentTemplate::render(size_t count)
@@ -176,6 +228,19 @@ void SegmentTemplate::render_diamond(size_t count)
 
     glsafe(glBindVertexArray(m_diamond_vao_id));
     glsafe(glDrawArraysInstanced(GL_TRIANGLES, 0, m_diamond_vertex_count, static_cast<GLsizei>(count)));
+    glsafe(glBindVertexArray(curr_vertex_array));
+}
+
+void SegmentTemplate::render_vanilla_tube(size_t count)
+{
+    if (m_vanilla_tube_vao_id == 0 || m_vanilla_tube_vbo_id == 0 || count == 0)
+        return;
+
+    int curr_vertex_array;
+    glsafe(glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &curr_vertex_array));
+
+    glsafe(glBindVertexArray(m_vanilla_tube_vao_id));
+    glsafe(glDrawArraysInstanced(GL_TRIANGLES, 0, m_vanilla_tube_vertex_count, static_cast<GLsizei>(count)));
     glsafe(glBindVertexArray(curr_vertex_array));
 }
 
