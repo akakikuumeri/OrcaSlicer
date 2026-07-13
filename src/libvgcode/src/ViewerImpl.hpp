@@ -147,6 +147,8 @@ public:
     // straight span containing source_edge. The G-code timeline itself is not
     // folded; this is for render diagnostics such as the tight-proxy overlay.
     bool get_coalesced_render_run(size_t source_edge, Interval& source_edges) const;
+    bool get_extrusion_chunk_debug_info(size_t source_edge, ExtrusionChunkDebugInfo& info) const;
+    void set_debug_highlighted_chunk(size_t render_start);
     float get_estimated_time() const { return m_total_time[static_cast<size_t>(m_settings.time_mode)]; }
     float get_estimated_time_at(size_t id) const;
     Color get_vertex_color(const PathVertex& vertex) const;
@@ -315,6 +317,16 @@ private:
     std::vector<CollinearRenderRun> m_collinear_render_runs;
     std::vector<uint32_t> m_collinear_run_at_source_edge;
 
+    struct DebugChunkRecord
+    {
+        ExtrusionChunkDebugInfo info;
+        uint32_t render_start{ 0 };
+    };
+    // Rebuilt with the enabled GPU chunks, so it describes exactly the
+    // currently visible render stream rather than a source-G-code estimate.
+    std::vector<DebugChunkRecord> m_debug_chunks;
+    int m_debug_highlighted_chunk_start{ -1 };
+
     // Adjacent-vertex distance, precomputed once at load() so that rebuilding
     // the enabled-chunk list on a layer-slider move (update_enabled_entities)
     // does not repeat sqrt for every edge in the newly visible range.
@@ -389,6 +401,8 @@ private:
     int m_uni_segments_window_reflection_id{ -1 };
     int m_uni_segments_lod_min_bead_px_id{ -1 };
     int m_uni_segments_debug_chunk_tint_id{ -1 };
+    int m_uni_segments_debug_highlight_chunk_start_id{ -1 };
+    int m_uni_segments_individual_edge_sdf_id{ -1 };
     int m_uni_segments_profile_mode_id{ -1 };
     int m_uni_segments_tight_proxy_id{ -1 };
     int m_uni_segments_px_per_mm_id{ -1 };

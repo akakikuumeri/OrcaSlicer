@@ -37,6 +37,14 @@ set_tests_properties(extrusion_preview_tight_proxy_equivalence PROPERTIES
     TIMEOUT 60
 )
 
+add_test(NAME extrusion_preview_chunk_debug_inspector
+    COMMAND $<TARGET_FILE:extrusion_preview_render> --chunk-debug-inspector
+)
+set_tests_properties(extrusion_preview_chunk_debug_inspector PROPERTIES
+    LABELS "libvgcode;render"
+    TIMEOUT 60
+)
+
 add_test(NAME extrusion_preview_collinear_render_coalescing
     COMMAND $<TARGET_FILE:extrusion_preview_render> --collinear-render-coalescing
 )

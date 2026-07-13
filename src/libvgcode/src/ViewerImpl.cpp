@@ -802,6 +802,8 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_segments_window_reflection_id      = glGetUniformLocation(m_segments_shader_id, "u_window_reflection");
     m_uni_segments_lod_min_bead_px_id         = glGetUniformLocation(m_segments_shader_id, "u_lod_min_bead_px");
     m_uni_segments_debug_chunk_tint_id        = glGetUniformLocation(m_segments_shader_id, "u_debug_chunk_tint");
+    m_uni_segments_debug_highlight_chunk_start_id = glGetUniformLocation(m_segments_shader_id, "u_debug_highlight_chunk_start");
+    m_uni_segments_individual_edge_sdf_id     = glGetUniformLocation(m_segments_shader_id, "u_individual_edge_sdf");
     m_uni_segments_profile_mode_id            = glGetUniformLocation(m_segments_shader_id, "u_profile_mode");
     m_uni_segments_tight_proxy_id             = glGetUniformLocation(m_segments_shader_id, "u_tight_proxy");
     m_uni_segments_instance_offset_id         = glGetUniformLocation(m_segments_shader_id, "u_instance_offset");
@@ -965,6 +967,8 @@ void ViewerImpl::reset()
     m_render_vertex_sources.clear();
     m_collinear_render_runs.clear();
     m_collinear_run_at_source_edge.clear();
+    m_debug_chunks.clear();
+    m_debug_highlighted_chunk_start = -1;
     m_valid_lines_bitset.clear();
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     m_cog_marker.reset();
@@ -1379,6 +1383,14 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
         }
         return true;
     };
+    // A role marks a distinct printed extrusion (for example a normal wall
+    // followed by bridge filament).  It may share a G-code endpoint with the
+    // previous role, but it must never become SDF neighbour context for it:
+    // otherwise both chunks shade the same union with different colours.
+    const auto same_extrusion_role = [&](uint32_t first, uint32_t second) {
+        return m_vertices[first].type == m_vertices[second].type &&
+               (!m_vertices[first].is_extrusion() || m_vertices[first].role == m_vertices[second].role);
+    };
     const auto same_straight_direction = [&](uint32_t first, uint32_t second) {
         const Vec3 a = { m_positions_cpu[first + 1][0] - m_positions_cpu[first][0],
                          m_positions_cpu[first + 1][1] - m_positions_cpu[first][1],
@@ -1434,8 +1446,10 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
 
         const uint32_t last_edge = real_extrusion_edges[last_edge_index];
         const bool has_before = first_edge_index > 0 &&
+                                same_extrusion_role(real_extrusion_edges[first_edge_index - 1], first_edge) &&
                                 edges_connect(real_extrusion_edges[first_edge_index - 1], first_edge);
         const bool has_after = last_edge_index + 1 < real_extrusion_edges.size() &&
+                               same_extrusion_role(last_edge, real_extrusion_edges[last_edge_index + 1]) &&
                                edges_connect(last_edge, real_extrusion_edges[last_edge_index + 1]);
 
         if (has_before)
@@ -1539,8 +1553,11 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
 
 void ViewerImpl::update_enabled_entities()
 {
-    if (m_vertices.empty())
+    if (m_vertices.empty()) {
+        m_debug_chunks.clear();
+        m_debug_highlighted_chunk_start = -1;
         return;
+    }
 
     std::vector<UVec4>  enabled_chunks;
     std::vector<uint32_t> enabled_options;
@@ -1579,6 +1596,10 @@ void ViewerImpl::update_enabled_entities()
     // CPU-vs-VS relocation of the same box, not a box-sizing change.
     struct ChunkDesc { std::array<Vec4, 4> t; };
     std::vector<ChunkDesc> chunk_descs;
+    std::vector<DebugChunkRecord> debug_chunks;
+    // Keep diagnostics meaningful on ES too, where the desktop depth guard is
+    // not compiled but a parent-chunk list is still produced.
+    constexpr size_t DEBUG_DEPTH_BUCKET_SIZE = 512;
 
     const float pad_unit = std::max(m_settings.extrusion_render.cap_radius_scale, 0.25f) * 0.12f + 0.02f;
     constexpr float JUNCTION_EPS2 = EXTRUSION_JUNCTION_EPSILON_MM * EXTRUSION_JUNCTION_EPSILON_MM;
@@ -1738,11 +1759,15 @@ void ViewerImpl::update_enabled_entities()
     // junction then render the IDENTICAL union surface there, so the
     // overlapping end caps cannot z-fight, and the elbow blends smoothly even
     // across chunk splits.
-    auto emit_chunk = [&](uint32_t start, uint32_t count, uint32_t ext_bits, uint32_t color_vertex) {
+    auto emit_chunk = [&](uint32_t start, uint32_t count, uint32_t ext_bits, uint32_t color_vertex,
+                          uint32_t source_first_edge, uint32_t source_last_edge,
+                          bool coalesced_straight_run) {
         if (count < 2 || start + count > m_positions_cpu.size())
             return;
         ChunkDesc desc = compute_desc(start, count, ext_bits & 7u, (ext_bits >> 3u) & 7u);
         uint32_t flags = color_vertex << 1u;
+        if ((enabled_chunks.size() & 1u) != 0u)
+            flags |= 1u;
         const Vec3 a = pos3(start);
         const Vec3 b = pos3(start + count - 1);
         const Vec3 ab = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
@@ -1759,6 +1784,15 @@ void ViewerImpl::update_enabled_entities()
             flags |= 0x80000000u;
         enabled_chunks.push_back({ start, count, ext_bits, flags });
         chunk_descs.push_back(desc);
+        DebugChunkRecord debug;
+        debug.render_start = start;
+        debug.info.source_edges = { source_first_edge, source_last_edge };
+        debug.info.render_start = start;
+        debug.info.core_vertex_count = count;
+        debug.info.sdf_vertex_count = count + (ext_bits & 7u) + ((ext_bits >> 3u) & 7u);
+        debug.info.break_cause = ext_bits >> 6u;
+        debug.info.coalesced_straight_run = coalesced_straight_run;
+        debug_chunks.push_back(debug);
     };
 
     // Collect drawable edge starts using the same rules as the legacy per-segment path.
@@ -1805,8 +1839,9 @@ void ViewerImpl::update_enabled_entities()
     // visible. During intra-layer playback a partially revealed run keeps its
     // original edges, so the timeline remains exact instead of showing future
     // toolpath prematurely.
+    const bool individual_edge_sdf = m_settings.extrusion_render.individual_edge_sdf;
     std::vector<const CollinearRenderRun*> active_collinear_runs;
-    if (!m_collinear_render_runs.empty()) {
+    if (!individual_edge_sdf && !m_collinear_render_runs.empty()) {
         std::vector<EdgeStart> uncoalesced_edges;
         uncoalesced_edges.reserve(edge_starts.size());
         for (size_t e = 0; e < edge_starts.size();) {
@@ -1829,14 +1864,15 @@ void ViewerImpl::update_enabled_entities()
         edge_starts = std::move(uncoalesced_edges);
     }
 
-    const uint32_t max_chunk_vertices = static_cast<uint32_t>(std::clamp(
+    const uint32_t max_chunk_vertices = individual_edge_sdf ? 2u : static_cast<uint32_t>(std::clamp(
         m_settings.extrusion_render.max_chunk_vertices, 1, static_cast<int>(MAX_CHUNK_VERTICES_HARD)));
 
     // Merge consecutive edges into polyline chunks.
     // Returns 0 when the chunk can extend; otherwise the break cause.
     // 1 = edge-index gap (skipped/interleaved vertex), 2 = sharp bend,
     // 3 = width/height change, 4 = max chunk verts, 5 = polyline broken
-    // (invalid edge / no continuation), 6 = move-type change.
+    // (invalid edge / no continuation), 6 = move-type change, 7 = extrusion
+    // role change (a separate physical bead/material boundary).
     auto chunk_break_cause = [&](uint32_t chunk_start, uint32_t chunk_count,
                                  uint32_t prev_edge, uint32_t next_edge) -> uint32_t {
         if (chunk_count >= max_chunk_vertices)
@@ -1862,11 +1898,16 @@ void ViewerImpl::update_enabled_entities()
         if (!m_valid_lines_bitset[next_edge])
             return 5u;
 
-        const PathVertex& v_last = m_vertices[last_v];
-        const PathVertex& v_next = m_vertices[next_v];
-        if (v_last.type != v_next.type)
+        const PathVertex& previous_segment = m_vertices[prev_edge];
+        const PathVertex& next_segment = m_vertices[next_edge];
+        if (previous_segment.type != next_segment.type)
             return 6u;
-        if (v_last.is_extrusion()) {
+        if (previous_segment.is_extrusion()) {
+            // A change to BridgeInfill/OverhangPerimeter is not a smooth
+            // centreline joint.  Keep both the parent chunk and its SDF
+            // neighbour extension on their own side of the colour boundary.
+            if (previous_segment.role != next_segment.role)
+                return 7u;
             if (!extrusion_polyline_continues(next_v, m_vertices, m_valid_lines_bitset))
                 return 5u;
             // Don't merge hanging-circle beads with normal cross-sections.
@@ -1918,7 +1959,9 @@ void ViewerImpl::update_enabled_entities()
                 if (backward ? (j == 0) : (j + 1 >= m_vertices.size()))
                     break;
                 const uint32_t next = backward ? j - 1 : j + 1;
-                if (m_vertices[next].type != sv.type)
+                const uint32_t neighbor_edge = backward ? next : j;
+                if (m_vertices[neighbor_edge].type != sv.type ||
+                    (sv.is_extrusion() && m_vertices[neighbor_edge].role != sv.role))
                     break;
                 const float len = backward ? m_edge_length_mm[next] : m_edge_length_mm[j];
                 if (len >= EXTRUSION_JUNCTION_EPSILON_MM) {
@@ -1934,8 +1977,8 @@ void ViewerImpl::update_enabled_entities()
             }
             return covered > 0.0f ? ext : 0;
         };
-        uint32_t ext_before = ext_count(start, true);
-        uint32_t ext_after  = ext_count(last_v, false);
+        uint32_t ext_before = individual_edge_sdf ? 0u : ext_count(start, true);
+        uint32_t ext_after  = individual_edge_sdf ? 0u : ext_count(last_v, false);
         // The shader's per-ray edge mask is 32-bit: cap extended vertices at 32.
         const uint32_t ext_budget = count < 32u ? 32u - count : 0u;
         if (ext_before + ext_after > ext_budget) {
@@ -1945,14 +1988,15 @@ void ViewerImpl::update_enabled_entities()
         uint32_t ext_bits = ext_before | (ext_after << 3u);
         // Break cause kept in bits 6+ for future diagnostics (unused by shaders).
         ext_bits |= break_cause << 6u;
-        emit_chunk(start, count, ext_bits, start);
+        emit_chunk(start, count, ext_bits, start, start, last_v - 1u, false);
     }
 
     // These have a core count of two no matter how many source G1 moves they
     // replace, so Max chunk vertices remains a bound on generic curved/path
     // chunks without needlessly splitting a mathematically identical line.
     for (const CollinearRenderRun* run : active_collinear_runs)
-        emit_chunk(run->render_start, 2u, run->extension_bits, run->render_start);
+        emit_chunk(run->render_start, 2u, run->extension_bits, run->render_start,
+                   run->first_source_edge, run->last_source_edge, true);
 
 #ifndef ENABLE_OPENGL_ES
     // Depth-guard (see render_segments) needs top-down chunks only when more
@@ -1968,14 +2012,20 @@ void ViewerImpl::update_enabled_entities()
         });
         std::vector<UVec4> sorted_chunks(enabled_chunks.size());
         std::vector<ChunkDesc> sorted_descs(chunk_descs.size());
+        std::vector<DebugChunkRecord> sorted_debug_chunks(debug_chunks.size());
         for (uint32_t i = 0; i < order.size(); ++i) {
             sorted_chunks[i] = enabled_chunks[order[i]];
             sorted_descs[i]  = chunk_descs[order[i]];
+            sorted_debug_chunks[i] = debug_chunks[order[i]];
         }
         enabled_chunks = std::move(sorted_chunks);
         chunk_descs    = std::move(sorted_descs);
+        debug_chunks   = std::move(sorted_debug_chunks);
     }
 #endif // ENABLE_OPENGL_ES
+
+    for (size_t chunk_id = 0; chunk_id < debug_chunks.size(); ++chunk_id)
+        debug_chunks[chunk_id].info.depth_bucket = chunk_id / DEBUG_DEPTH_BUCKET_SIZE;
 
 #ifdef ENABLE_OPENGL_ES
     std::vector<uint32_t> enabled_segments_legacy;
@@ -2004,6 +2054,7 @@ void ViewerImpl::update_enabled_entities()
             const UVec4& chunk = enabled_chunks[chunk_id];
             const uint32_t first_edge = chunk[0];
             const uint32_t last_edge = chunk[0] + chunk[1] - 2;
+            const size_t proxy_count_before = tight_proxies.size();
             for (uint32_t edge = first_edge; edge <= last_edge; ++edge) {
                 const Vec4& a = m_positions_cpu[edge];
                 const Vec4& b = m_positions_cpu[edge + 1];
@@ -2017,6 +2068,7 @@ void ViewerImpl::update_enabled_entities()
                 tight_proxies.push_back({ chunk[0], chunk[1], proxy_bits, chunk[3] | 0x80000000u });
                 tight_proxy_descs.push_back(chunk_descs[chunk_id]);
             }
+            debug_chunks[chunk_id].info.tight_proxy_count = tight_proxies.size() - proxy_count_before;
             if ((chunk_id + 1) % DEPTH_GUARD_BUCKET_SIZE == 0)
                 m_tight_proxy_bucket_offsets.push_back(tight_proxies.size());
         }
@@ -2066,6 +2118,7 @@ void ViewerImpl::update_enabled_entities()
     glsafe(glBindBuffer(GL_TEXTURE_BUFFER, 0));
 #endif // ENABLE_OPENGL_ES
 
+    m_debug_chunks = std::move(debug_chunks);
     m_settings.update_enabled_entities = false;
 }
 
@@ -2372,6 +2425,7 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     const int old_max_chunk = m_settings.extrusion_render.max_chunk_vertices;
     const float old_cap_radius_scale = m_settings.extrusion_render.cap_radius_scale;
     const EExtrusionOverlap old_overlap = m_settings.extrusion_render.overlap;
+    const bool old_individual_edge_sdf = m_settings.extrusion_render.individual_edge_sdf;
     m_settings.extrusion_render = settings;
     m_settings.extrusion_render.raymarch_steps = std::clamp(m_settings.extrusion_render.raymarch_steps, 6, 32);
     m_settings.extrusion_render.max_chunk_vertices = std::clamp(m_settings.extrusion_render.max_chunk_vertices, 1,
@@ -2391,7 +2445,8 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     // Chunk list is rebuilt from CPU caches; not every frame, only when these
     // change (cap_radius_scale feeds the precomputed descriptor AABB padding).
     if (old_max_chunk != m_settings.extrusion_render.max_chunk_vertices ||
-        old_cap_radius_scale != m_settings.extrusion_render.cap_radius_scale) {
+        old_cap_radius_scale != m_settings.extrusion_render.cap_radius_scale ||
+        old_individual_edge_sdf != m_settings.extrusion_render.individual_edge_sdf) {
         m_settings.update_enabled_entities = true;
         // Apply immediately so the slider is noticeable without waiting for the next render flag flush.
         update_enabled_entities();
@@ -2472,6 +2527,24 @@ bool ViewerImpl::get_coalesced_render_run(size_t source_edge, Interval& source_e
     const CollinearRenderRun& run = m_collinear_render_runs[run_lookup - 1u];
     source_edges = { run.first_source_edge, run.last_source_edge };
     return true;
+}
+
+bool ViewerImpl::get_extrusion_chunk_debug_info(size_t source_edge, ExtrusionChunkDebugInfo& info) const
+{
+    for (const DebugChunkRecord& record : m_debug_chunks) {
+        const Interval& edges = record.info.source_edges;
+        if (edges[0] <= source_edge && source_edge <= edges[1]) {
+            info = record.info;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ViewerImpl::set_debug_highlighted_chunk(size_t render_start)
+{
+    m_debug_highlighted_chunk_start = render_start <= static_cast<size_t>(std::numeric_limits<int>::max())
+        ? static_cast<int>(render_start) : -1;
 }
 
 Color ViewerImpl::get_vertex_color(const PathVertex& v) const
@@ -2985,6 +3058,10 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         glsafe(glUniform1f(m_uni_segments_lod_min_bead_px_id, er.lod_min_bead_px));
     if (m_uni_segments_debug_chunk_tint_id != -1)
         glsafe(glUniform1f(m_uni_segments_debug_chunk_tint_id, er.debug_chunk_tint ? 1.0f : 0.0f));
+    if (m_uni_segments_debug_highlight_chunk_start_id != -1)
+        glsafe(glUniform1i(m_uni_segments_debug_highlight_chunk_start_id, m_debug_highlighted_chunk_start));
+    if (m_uni_segments_individual_edge_sdf_id != -1)
+        glsafe(glUniform1i(m_uni_segments_individual_edge_sdf_id, er.individual_edge_sdf ? 1 : 0));
     if (m_uni_segments_profile_mode_id != -1)
         glsafe(glUniform1i(m_uni_segments_profile_mode_id, m_fragment_profile_mode));
     if (m_uni_segments_tight_proxy_id != -1)

@@ -343,6 +343,12 @@ public:
     // If this edge belongs to a render-only coalesced straight run, return
     // its inclusive source-edge interval. Playback still uses source edges.
     bool get_coalesced_render_run(size_t source_edge, Interval& source_edges) const;
+    // Returns the exact parent SDF chunk currently rendering source_edge.
+    // This is diagnostics-only metadata for the interactive chunk inspector.
+    bool get_extrusion_chunk_debug_info(size_t source_edge, ExtrusionChunkDebugInfo& info) const;
+    // Highlights the parent chunk with this internal render start. Pass
+    // size_t(-1) to clear the diagnostics-only highlight.
+    void set_debug_highlighted_chunk(size_t render_start);
     //
     // Return the total estimated time, in seconds, using the current time mode.
     //

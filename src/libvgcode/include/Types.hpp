@@ -8,8 +8,9 @@
 #define VGCODE_ENABLE_COG_AND_TOOL_MARKERS 0
 
 #include <array>
-#include <vector>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace libvgcode {
 
@@ -118,12 +119,17 @@ struct ExtrusionRenderSettings
     // Screen-space ambient occlusion (preview post-process)
     bool  ssao_enabled{ false };
     float ssao_intensity{ 0.55f };
-    // Debug: darken every second polyline chunk instance so chunk boundaries
-    // (and the effect of Max chunk vertices) are visible on screen.
+    // Debug: darken every second parent polyline chunk so chunk boundaries
+    // (and the effect of Max chunk vertices) are visible on screen. Tight
+    // proxies belonging to one parent receive the same tint.
     bool  debug_chunk_tint{ false };
     // Desktop-only tight edge proxies. They rasterize a small oriented box per
     // edge but evaluate their parent polyline SDF, preserving seamless joints.
     bool  tight_proxy{ true };
+    // Experimental desktop path: every drawable G-code edge owns one pill SDF
+    // and a snug proxy with a fixed 0.2 mm end overlap. Hardware depth chooses
+    // the visible union instead of a parent polyline SDF sharing its surface.
+    bool  individual_edge_sdf{ false };
     // Desktop only: populate a cheap old-preview-style inner diamond depth
     // map, then use it to reject fully hidden detailed-bead proxy fragments.
     // The diamonds are deliberately shrunken inside the SDF bead, so this
@@ -188,6 +194,21 @@ using AABox = std::array<Vec3, 2>;
 // [1] -> max
 //
 using Interval = std::array<std::size_t, 2>;
+
+// Render-only parent-chunk information exposed for the interactive chunk
+// inspector. Source edges refer to the original G-code stream, while
+// render_start is the internal vertex used by the GPU chunk descriptor.
+struct ExtrusionChunkDebugInfo
+{
+    Interval source_edges{ size_t(-1), size_t(-1) }; // inclusive
+    size_t render_start{ size_t(-1) };
+    size_t core_vertex_count{ 0 };
+    size_t sdf_vertex_count{ 0 };
+    size_t tight_proxy_count{ 0 };
+    size_t depth_bucket{ 0 };
+    uint32_t break_cause{ 0 };
+    bool coalesced_straight_run{ false };
+};
 
 //
 // View types

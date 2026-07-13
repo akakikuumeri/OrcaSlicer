@@ -333,6 +333,7 @@ struct RenderOptions
     int   raymarch_steps     = 16;   // libvgcode / app default
     int   max_chunk_vertices = 8;    // libvgcode / app default
     bool  tight_proxy        = true;
+    bool  individual_edge_sdf = false;
     bool  inner_core_depth_guard = true;
     float lod_min_bead_px    = 0.f;  // 0 = LOD off
     float px_per_mm          = 0.f;  // 0 = unset (ortho derives it automatically)
@@ -369,6 +370,7 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.raymarch_steps     = opts.raymarch_steps;
     er.max_chunk_vertices = opts.max_chunk_vertices;
     er.tight_proxy        = opts.tight_proxy;
+    er.individual_edge_sdf = opts.individual_edge_sdf;
     er.inner_core_depth_guard = opts.inner_core_depth_guard;
     er.cross_section      = opts.cross_section;
     er.overlap            = opts.overlap;
@@ -570,6 +572,65 @@ inline ImageDifference compare_tight_proxy_to_parent_chunk()
     const std::vector<uint8_t> parent = render_preview_rgba(path, eye, center, opts);
     opts.tight_proxy = true;
     return compare_rgba(parent, render_preview_rgba(path, eye, center, opts));
+}
+
+// The mouse inspector must report the same parent chunks that are submitted
+// to the GPU. Exercise the one-edge slider floor, then rebuild the exact same
+// G-code as a single curved parent chunk. This protects the diagnostic API
+// from drifting away from the renderer's real chunking or tight-proxy list.
+inline void verify_chunk_debug_inspector()
+{
+    GlContext ctx(64, 64);
+    compile_libvgcode_shaders();
+
+    libvgcode::Viewer viewer;
+    const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    viewer.init(version ? version : "3.2");
+
+    libvgcode::ExtrusionRenderSettings settings;
+    settings.max_chunk_vertices = 1;
+    settings.tight_proxy = true;
+    viewer.set_extrusion_render_settings(settings);
+    libvgcode::GCodeInputData path = make_gentle_arc_path(12);
+    viewer.load(std::move(path));
+
+    libvgcode::ExtrusionChunkDebugInfo one_edge;
+    if (!viewer.get_extrusion_chunk_debug_info(0, one_edge) ||
+        one_edge.source_edges != libvgcode::Interval{ 0, 0 } ||
+        one_edge.core_vertex_count != 2 || one_edge.sdf_vertex_count < 2 ||
+        one_edge.tight_proxy_count != 1 || one_edge.coalesced_straight_run) {
+        viewer.shutdown();
+        throw std::runtime_error("single-edge chunk inspector metadata is incorrect");
+    }
+
+    settings.max_chunk_vertices = 24;
+    viewer.set_extrusion_render_settings(settings);
+    libvgcode::ExtrusionChunkDebugInfo merged;
+    if (!viewer.get_extrusion_chunk_debug_info(6, merged) ||
+        merged.source_edges[0] > 6 || merged.source_edges[1] < 6 ||
+        merged.core_vertex_count <= 2 || merged.sdf_vertex_count < merged.core_vertex_count ||
+        merged.tight_proxy_count != merged.core_vertex_count - 1 ||
+        merged.coalesced_straight_run) {
+        viewer.shutdown();
+        throw std::runtime_error("merged chunk inspector metadata is incorrect");
+    }
+
+    settings.individual_edge_sdf = true;
+    viewer.set_extrusion_render_settings(settings);
+    libvgcode::ExtrusionChunkDebugInfo individual;
+    if (!viewer.get_extrusion_chunk_debug_info(6, individual) ||
+        individual.source_edges != libvgcode::Interval{ 6, 6 } ||
+        individual.core_vertex_count != 2 || individual.sdf_vertex_count != 2 ||
+        individual.tight_proxy_count != 1 || individual.coalesced_straight_run) {
+        viewer.shutdown();
+        throw std::runtime_error("individual-edge SDF metadata is incorrect");
+    }
+
+    // This is the exact ID consumed by the renderer's diagnostics uniform;
+    // clearing it must also be a valid public call.
+    viewer.set_debug_highlighted_chunk(individual.render_start);
+    viewer.set_debug_highlighted_chunk(size_t(-1));
+    viewer.shutdown();
 }
 
 // The cheap global diamond prepass is permitted to remove hidden work only.
@@ -1445,6 +1506,7 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
     er.raymarch_steps     = opts.raymarch_steps;
     er.max_chunk_vertices = opts.max_chunk_vertices;
     er.tight_proxy        = opts.tight_proxy;
+    er.individual_edge_sdf = opts.individual_edge_sdf;
     er.inner_core_depth_guard = opts.inner_core_depth_guard;
     er.cross_section      = opts.cross_section;
     er.overlap            = opts.overlap;
@@ -1676,7 +1738,7 @@ inline void run_profile_extreme(int layers = 150, float spacing = 0.45f, int ray
 inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float close_half_h = 3.f,
                                 float offset_x = 0.f, float offset_y = 0.f, bool layer_scaling = false,
                                 int fragment_profile_mode = 0, int max_chunk_vertices = 8, bool tight_proxy = false,
-                                bool inner_core_depth_guard = true)
+                                bool inner_core_depth_guard = true, bool individual_edge_sdf = false)
 {
     const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
     const GCodeSceneBounds scene = get_gcode_scene_bounds(path);
@@ -1690,6 +1752,7 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
     opts.max_chunk_vertices = max_chunk_vertices;
     opts.tight_proxy = tight_proxy;
     opts.inner_core_depth_guard = inner_core_depth_guard;
+    opts.individual_edge_sdf = individual_edge_sdf;
     opts.cross_section  = libvgcode::EExtrusionCrossSection::Squeeze;
 
     // Official real-G-code benchmark view: a 2x zoomed oblique whole-part
@@ -1711,7 +1774,8 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
         opts.px_per_mm = static_cast<float>(opts.height) / scene.diagonal;
         const double ms = benchmark_scene_ms(path, whole_eye, scene.center, opts, "extrusion_preview_gcode_bench_whole.png",
                                              nullptr, 0, fragment_profile_mode);
-        std::printf("gcode bench: whole part %.2f ms/frame (%.1f fps)\n",
+        std::printf("gcode bench%s: whole part %.2f ms/frame (%.1f fps)\n",
+                    individual_edge_sdf ? " individual-edge" : "",
                     ms, ms > 0.0 ? 1000.0 / ms : 0.0);
     }
 
@@ -1724,8 +1788,9 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
         opts.ortho_half_h = close_half_h;
         const double ms = benchmark_scene_ms(path, close_eye, close_center, opts, "extrusion_preview_gcode_bench_close.png",
                                              nullptr, 0, fragment_profile_mode);
-        std::printf("gcode bench: close zoom (half_h=%.1fmm) %.2f ms/frame (%.1f fps)\n",
-                    close_half_h, ms, ms > 0.0 ? 1000.0 / ms : 0.0);
+        std::printf("gcode bench%s: close zoom (half_h=%.1fmm) %.2f ms/frame (%.1f fps)\n",
+                    individual_edge_sdf ? " individual-edge" : "", close_half_h,
+                    ms, ms > 0.0 ? 1000.0 / ms : 0.0);
     }
 
     if (layer_scaling) {
@@ -1814,7 +1879,8 @@ inline void run_gcode_frame_breakdown(const std::filesystem::path& gcode_path, i
 // directions: one top layer, a close oblique slice, a side-on stack, and the
 // complete isometric model.
 inline void render_benchy_scene_set(const std::filesystem::path& gcode_path,
-                                    const std::filesystem::path& output_dir)
+                                    const std::filesystem::path& output_dir,
+                                    bool individual_edge_sdf = false)
 {
     const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
     const GCodeSceneBounds scene = get_gcode_scene_bounds(path);
@@ -1825,6 +1891,7 @@ inline void render_benchy_scene_set(const std::filesystem::path& gcode_path,
     RenderOptions opts;
     opts.width = 1920;
     opts.height = 1080;
+    opts.individual_edge_sdf = individual_edge_sdf;
 
     const libvgcode::Vec3 top_center = { scene.center[0], scene.center[1], scene.max[2] };
     const libvgcode::Vec3 top_eye = { top_center[0], top_center[1] + 0.001f, top_center[2] + 0.5f * scene.diagonal };
@@ -1866,7 +1933,8 @@ inline void render_benchy_scene_set(const std::filesystem::path& gcode_path,
     opts.visible_layer_count = 0;
     render_preview_png(output_dir / "benchy_isometric_all_layers.png", path, whole_eye, scene.center, opts);
 
-    std::printf("Wrote Benchy scene set to %s (1, %zu, %zu, and all %zu layers)\n",
+    std::printf("Wrote %s Benchy scene set to %s (1, %zu, %zu, and all %zu layers)\n",
+                individual_edge_sdf ? "individual-edge SDF" : "parent-chunk SDF",
                 output_dir.string().c_str(), close_layers, side_layers, scene.layer_count);
 }
 

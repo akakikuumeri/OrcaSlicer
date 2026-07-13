@@ -322,6 +322,16 @@ bool Viewer::get_coalesced_render_run(size_t source_edge, Interval& source_edges
     return m_impl->get_coalesced_render_run(source_edge, source_edges);
 }
 
+bool Viewer::get_extrusion_chunk_debug_info(size_t source_edge, ExtrusionChunkDebugInfo& info) const
+{
+    return m_impl->get_extrusion_chunk_debug_info(source_edge, info);
+}
+
+void Viewer::set_debug_highlighted_chunk(size_t render_start)
+{
+    m_impl->set_debug_highlighted_chunk(render_start);
+}
+
 float Viewer::get_estimated_time() const
 {
     return m_impl->get_estimated_time();

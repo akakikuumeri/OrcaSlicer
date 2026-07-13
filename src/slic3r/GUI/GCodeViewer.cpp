@@ -2479,18 +2479,29 @@ void GCodeViewer::render_tight_proxy_debug()
 {
     TightProxyDebug& debug = m_tight_proxy_debug;
     const libvgcode::ExtrusionRenderSettings& settings = m_viewer.get_extrusion_render_settings();
-    if (!debug.enabled || !settings.tight_proxy)
+    const auto clear_chunk_highlight = [&]() {
+        debug.source_edge_id = size_t(-1);
+        debug.has_chunk = false;
+        m_viewer.set_debug_highlighted_chunk(size_t(-1));
+    };
+    if (!debug.enabled || !settings.tight_proxy) {
+        clear_chunk_highlight();
         return;
+    }
 
     GLCanvas3D* canvas = wxGetApp().plater()->get_current_canvas3D();
-    if (canvas == nullptr)
+    if (canvas == nullptr) {
+        clear_chunk_highlight();
         return;
+    }
 
     const Size canvas_size = canvas->get_canvas_size();
     const Vec2d mouse = canvas->get_local_mouse_position();
     const libvgcode::Interval visible_range = m_viewer.get_view_visible_range();
-    if (canvas_size.get_width() <= 0 || canvas_size.get_height() <= 0 || mouse.x() < 0.0 || mouse.y() < 0.0)
+    if (canvas_size.get_width() <= 0 || canvas_size.get_height() <= 0 || mouse.x() < 0.0 || mouse.y() < 0.0) {
+        clear_chunk_highlight();
         return;
+    }
 
     const bool mouse_changed = (mouse - debug.last_mouse).squaredNorm() > 0.01;
     const bool range_changed = visible_range != debug.last_visible_range;
@@ -2553,6 +2564,7 @@ void GCodeViewer::render_tight_proxy_debug()
             debug.edge_end_id = proxy_last_edge;
             debug.model.reset();
         }
+        debug.source_edge_id = picked_edge;
 
         if (picked_edge != size_t(-1)) {
             const libvgcode::PathVertex& a = m_viewer.get_vertex_at(proxy_first_edge);
@@ -2571,17 +2583,28 @@ void GCodeViewer::render_tight_proxy_debug()
                 const Vec3f side_ref = std::abs(axis.z()) < 0.99f ? Vec3f::UnitZ() : Vec3f::UnitY();
                 const Vec3f side = side_ref.cross(axis).normalized();
                 const Vec3f up = axis.cross(side);
-                // Match the normal-edge tight proxy in Segments_Vertex_Shader:
-                // every G-code edge gets its own low, anisotropic box and its
-                // ends overlap just enough to cover the parent SDF union.
+                // Match Segments_Vertex_Shader: every G-code edge gets its
+                // own anisotropic box and its ends overlap just enough to
+                // cover the parent SDF union. Hanging-circle extrusion is
+                // asymmetric about its nominal centreline, so the inspector
+                // reproduces the raised box rather than lying about its Z.
                 const float half_width = std::max(0.5f * std::max(a.width, b.width), 1e-4f);
                 const float half_height = std::max(0.5f * std::max(a.height, b.height), 1e-4f);
-                constexpr float proxy_pad = 0.02f;
+                const auto is_hanging_role = [](libvgcode::EGCodeExtrusionRole role) {
+                    return role == libvgcode::EGCodeExtrusionRole::OverhangPerimeter ||
+                           role == libvgcode::EGCodeExtrusionRole::BridgeInfill ||
+                           role == libvgcode::EGCodeExtrusionRole::InternalBridgeInfill;
+                };
+                const bool hanging = is_hanging_role(a.role) || is_hanging_role(b.role);
+                const float hanging_radius = std::max(half_width, half_height);
+                const float up_center_offset = hanging ? hanging_radius - half_height : 0.0f;
+                const float up_half = hanging ? std::max(half_height, 2.0f * hanging_radius - half_height) : half_height;
+                const float proxy_pad = settings.individual_edge_sdf ? 0.002f : 0.02f;
                 const float proxy_side_half = half_width + proxy_pad;
-                const float proxy_up_half = half_height + proxy_pad;
-                const float end_pad = std::max(half_width, half_height) + proxy_pad;
+                const float proxy_up_half = up_half + proxy_pad;
+                const float end_pad = settings.individual_edge_sdf ? 0.2f : std::max(half_width, up_half) + proxy_pad;
                 const float half_length = 0.5f * length + end_pad;
-                const Vec3f center = 0.5f * (start + end);
+                const Vec3f center = 0.5f * (start + end) + up * up_center_offset;
 
                 std::array<Vec3f, 8> corners;
                 for (int x = 0; x < 2; ++x) {
@@ -2618,6 +2641,16 @@ void GCodeViewer::render_tight_proxy_debug()
                 debug.proxy_half_length_mm = half_length;
             }
         }
+    }
+
+    if (debug.source_edge_id != size_t(-1) &&
+        m_viewer.get_extrusion_chunk_debug_info(debug.source_edge_id, debug.chunk)) {
+        debug.has_chunk = true;
+        m_viewer.set_debug_highlighted_chunk(debug.chunk.render_start);
+    }
+    else {
+        debug.has_chunk = false;
+        m_viewer.set_debug_highlighted_chunk(size_t(-1));
     }
 
     if (!debug.model.is_initialized())
@@ -3741,18 +3774,40 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         rm.size_factor = marker_size;
 
         imgui.disabled_begin(!er.tight_proxy);
-        ImGui::Checkbox("Highlight tight proxy under mouse", &m_tight_proxy_debug.enabled);
+        ImGui::Checkbox("Inspect proxy and parent chunk under mouse", &m_tight_proxy_debug.enabled);
         imgui.disabled_end();
         if (!er.tight_proxy)
-            ImGuiWrapper::text("Enable Tight proxy to inspect its edge boxes.");
+            ImGuiWrapper::text("Enable Tight proxy to inspect edge boxes and parent SDF chunks.");
         if (m_tight_proxy_debug.enabled && m_tight_proxy_debug.edge_id != size_t(-1)) {
-            char proxy_details[200];
-            sprintf(proxy_details, "edge %zu-%zu | pick %.1f px | bead %.3f x %.3f mm | proxy %.3f x %.3f mm | ends +%.3f mm",
+            char proxy_details[256];
+            snprintf(proxy_details, sizeof(proxy_details),
+                "edge %zu-%zu | pick %.1f px | bead %.3f x %.3f mm | proxy %.3f x %.3f mm | ends +%.3f mm",
                 m_tight_proxy_debug.edge_id, m_tight_proxy_debug.edge_end_id, m_tight_proxy_debug.pick_distance_px,
                 m_tight_proxy_debug.bead_width_mm, m_tight_proxy_debug.bead_height_mm,
                 m_tight_proxy_debug.proxy_width_mm, m_tight_proxy_debug.proxy_height_mm,
                 m_tight_proxy_debug.proxy_end_pad_mm);
             ImGuiWrapper::text(proxy_details);
+            if (m_tight_proxy_debug.has_chunk) {
+                const libvgcode::ExtrusionChunkDebugInfo& chunk = m_tight_proxy_debug.chunk;
+                const char* break_cause = "end / visibility boundary";
+                switch (chunk.break_cause) {
+                case 1: break_cause = "edge-index gap"; break;
+                case 2: break_cause = "sharp bend"; break;
+                case 3: break_cause = "width or height change"; break;
+                case 4: break_cause = "Max chunk vertices"; break;
+                case 5: break_cause = "polyline boundary"; break;
+                case 6: break_cause = "move-type change"; break;
+                case 7: break_cause = "extrusion-role change"; break;
+                }
+                char chunk_details[320];
+                snprintf(chunk_details, sizeof(chunk_details),
+                    "parent chunk: source edges %zu-%zu | %zu core + %zu SDF vertices | %zu proxies | depth bucket %zu | %s%s",
+                    chunk.source_edges[0], chunk.source_edges[1], chunk.core_vertex_count,
+                    chunk.sdf_vertex_count, chunk.tight_proxy_count, chunk.depth_bucket,
+                    break_cause, chunk.coalesced_straight_run ? " | coalesced straight run" : "");
+                ImGuiWrapper::text(chunk_details);
+                ImGuiWrapper::text("Parent SDF is highlighted amber; physical tight proxy is cyan.");
+            }
         }
 
         bool ssao_enabled = er.ssao_enabled;
@@ -3816,6 +3871,15 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             if (imgui.checkbox(_u8L("Darken every 2nd chunk"), debug_chunk_tint))
                 changed = true;
             er.debug_chunk_tint = debug_chunk_tint;
+
+            imgui.disabled_begin(!er.tight_proxy);
+            bool individual_edge_sdf = er.individual_edge_sdf;
+            if (imgui.checkbox(_u8L("Experimental: one pill SDF per G1"), individual_edge_sdf))
+                changed = true;
+            imgui.disabled_end();
+            er.individual_edge_sdf = individual_edge_sdf;
+            if (er.individual_edge_sdf)
+                ImGuiWrapper::text("No chunk union: snug sides, 0.2 mm end overlap, depth resolves joins.");
 
             ImGui::TreePop();
         }

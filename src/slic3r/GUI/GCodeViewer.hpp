@@ -246,12 +246,13 @@ mutable bool m_no_render_path { false };
     libvgcode::Viewer m_viewer;
     bool m_loaded_as_preview{ false };
 
-    // Opt-in visual aid for the desktop tight-proxy renderer. The proxy is
-    // selected from the edge under the mouse, without changing libvgcode's
-    // hot render path or inspecting its private GPU buffers.
+    // Opt-in visual aid for the desktop tight-proxy renderer. It selects the
+    // edge under the mouse, outlines its physical proxy, and asks libvgcode
+    // for the actual parent SDF chunk instead of reimplementing chunking here.
     struct TightProxyDebug
     {
         bool enabled{ false };
+        size_t source_edge_id{ size_t(-1) };
         size_t edge_id{ size_t(-1) };
         size_t edge_end_id{ size_t(-1) };
         Vec2d last_mouse{ DBL_MAX, DBL_MAX };
@@ -263,6 +264,8 @@ mutable bool m_no_render_path { false };
         float proxy_height_mm{ 0.0f };
         float proxy_end_pad_mm{ 0.0f };
         float proxy_half_length_mm{ 0.0f };
+        bool has_chunk{ false };
+        libvgcode::ExtrusionChunkDebugInfo chunk;
         GLModel model;
     };
     TightProxyDebug m_tight_proxy_debug;
