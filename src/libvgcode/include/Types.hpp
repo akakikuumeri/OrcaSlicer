@@ -108,8 +108,8 @@ struct ExtrusionRenderSettings
     // Debug: darken every second polyline chunk instance so chunk boundaries
     // (and the effect of Max chunk vertices) are visible on screen.
     bool  debug_chunk_tint{ false };
-    // Desktop-only tight overlapping edge proxies. Each proxy evaluates a
-    // small local SDF union instead of rasterizing a whole polyline-chunk box.
+    // Desktop-only tight edge proxies. They rasterize a small oriented box per
+    // edge but evaluate their parent polyline SDF, preserving seamless joints.
     bool  tight_proxy{ true };
 };
 

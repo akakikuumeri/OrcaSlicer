@@ -29,6 +29,14 @@ set_tests_properties(extrusion_preview_benchy_scenes PROPERTIES
     TIMEOUT 180
 )
 
+add_test(NAME extrusion_preview_tight_proxy_equivalence
+    COMMAND $<TARGET_FILE:extrusion_preview_render> --tight-proxy-equivalence
+)
+set_tests_properties(extrusion_preview_tight_proxy_equivalence PROPERTIES
+    LABELS "libvgcode;render"
+    TIMEOUT 60
+)
+
 add_executable(${_TEST_NAME}_tests
     ${_TEST_NAME}_tests.cpp
 )

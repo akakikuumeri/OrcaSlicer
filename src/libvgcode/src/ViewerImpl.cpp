@@ -1779,22 +1779,35 @@ void ViewerImpl::update_enabled_entities()
     m_texture_data.set_enabled_segments(enabled_segments_legacy);
     m_texture_data.set_enabled_options(enabled_options);
 #else
-    // Build one oriented proxy per core edge. The capsule end caps cover the
-    // joints, so each proxy follows exactly one extrusion segment (L + 2r).
+    // Build one oriented proxy per non-degenerate core edge. It only bounds
+    // rasterization: each proxy retains its parent's polyline index and
+    // descriptor so the fragment shader evaluates the continuous parent SDF.
+    // A one-edge SDF here would put a cap at every G-code edge, producing the
+    // visible fish-scale/bead seams this proxy path is intended to avoid.
     std::vector<UVec4> tight_proxies;
     std::vector<ChunkDesc> tight_proxy_descs;
     m_tight_proxy_bucket_offsets.clear();
     m_tight_proxy_bucket_offsets.push_back(0);
-    for (size_t chunk_id = 0; chunk_id < enabled_chunks.size(); ++chunk_id) {
-        const UVec4& chunk = enabled_chunks[chunk_id];
-        const uint32_t first_edge = chunk[0];
-        const uint32_t last_edge = chunk[0] + chunk[1] - 2;
-        for (uint32_t edge = first_edge; edge <= last_edge; ++edge) {
-            tight_proxies.push_back({ edge, 2u, 0u, chunk[3] | 0x80000000u });
-            tight_proxy_descs.push_back(compute_desc(edge, 2u, 0u, 0u));
+    // chunk.b reserves its low six bits for parent SDF extension counts and
+    // stores the tight proxy edge index in the remaining bits. Extremely large
+    // G-code streams fall back to regular chunk proxies rather than truncating
+    // an index and rendering incorrect geometry.
+    constexpr uint32_t TIGHT_PROXY_EDGE_LIMIT = (uint32_t(1) << 26u);
+    if (m_positions_cpu.size() <= TIGHT_PROXY_EDGE_LIMIT) {
+        for (size_t chunk_id = 0; chunk_id < enabled_chunks.size(); ++chunk_id) {
+            const UVec4& chunk = enabled_chunks[chunk_id];
+            const uint32_t first_edge = chunk[0];
+            const uint32_t last_edge = chunk[0] + chunk[1] - 2;
+            for (uint32_t edge = first_edge; edge <= last_edge; ++edge) {
+                if (m_edge_length_mm[edge] < EXTRUSION_JUNCTION_EPSILON_MM)
+                    continue;
+                const uint32_t proxy_bits = (edge << 6u) | (chunk[2] & 0x3fu);
+                tight_proxies.push_back({ chunk[0], chunk[1], proxy_bits, chunk[3] | 0x80000000u });
+                tight_proxy_descs.push_back(chunk_descs[chunk_id]);
+            }
+            if ((chunk_id + 1) % DEPTH_GUARD_BUCKET_SIZE == 0)
+                m_tight_proxy_bucket_offsets.push_back(tight_proxies.size());
         }
-        if ((chunk_id + 1) % DEPTH_GUARD_BUCKET_SIZE == 0)
-            m_tight_proxy_bucket_offsets.push_back(tight_proxies.size());
     }
     if (m_tight_proxy_bucket_offsets.back() != tight_proxies.size())
         m_tight_proxy_bucket_offsets.push_back(tight_proxies.size());

@@ -19,6 +19,7 @@ int main(int argc, char* argv[])
         std::filesystem::path gcode_out = "extrusion_preview_gcode.png";
         bool bench = false;
         bool profile_extreme = false;
+        bool tight_proxy_equivalence = false;
         bool benchy_scenes = false;
         std::filesystem::path benchy_scene_dir = "benchy-scenes";
         std::filesystem::path gcode_bench;
@@ -36,6 +37,8 @@ int main(int argc, char* argv[])
                 bench = true;
             else if (arg == "--profile-extreme")
                 profile_extreme = true;
+            else if (arg == "--tight-proxy-equivalence")
+                tight_proxy_equivalence = true;
             else if (arg == "--benchy" || arg == "--benchy-scenes") {
                 benchy_scenes = true;
                 if (i + 1 < argc && argv[i + 1][0] != '-')
@@ -70,7 +73,7 @@ int main(int argc, char* argv[])
             else if (arg == "--out-lod" && i + 1 < argc)
                 out_lod = argv[++i];
             else if (arg == "--help" || arg == "-h") {
-                std::cout << "Usage: extrusion_preview_render [--benchy-scenes [output-dir]] [--gcode-bench path]"
+                std::cout << "Usage: extrusion_preview_render [--benchy-scenes [output-dir]] [--tight-proxy-equivalence] [--gcode-bench path]"
                              " [--out-l path] [--out-arc path] [--out-grazing path] [--out-lod path]\n";
                 return 0;
             }
@@ -83,6 +86,12 @@ int main(int argc, char* argv[])
         if (profile_extreme) {
             extrusion_preview::run_profile_extreme();
             return 0;
+        }
+        if (tight_proxy_equivalence) {
+            const extrusion_preview::ImageDifference difference = extrusion_preview::compare_tight_proxy_to_parent_chunk();
+            std::cout << "tight proxy comparison: " << difference.changed_pixels << " changed pixels, max channel delta "
+                      << int(difference.max_channel_delta) << ", mean channel delta " << difference.mean_channel_delta << '\n';
+            return difference.changed_pixels < 20000 && difference.mean_channel_delta < 0.05 ? 0 : 1;
         }
         if (benchy_scenes) {
             extrusion_preview::render_benchy_scene_set(VGCODE_BENCHY_GCODE_PATH, benchy_scene_dir);

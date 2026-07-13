@@ -368,11 +368,10 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.lod_min_bead_px    = opts.lod_min_bead_px;
     er.debug_chunk_tint = opts.debug_chunk_tint;
     viewer.set_extrusion_render_settings(er);
-    // Ortho px_per_mm is exact — same convention as GCodeViewer (viewport px / near-plane width).
-    float px_per_mm = opts.px_per_mm;
-    if (px_per_mm <= 0.f && opts.ortho)
-        px_per_mm = static_cast<float>(height) / (2.f * opts.ortho_half_h);
-    viewer.set_screen_px_per_mm(px_per_mm);
+    // GCodeViewer currently leaves this optional screen-scale input unset.
+    // Keep it opt-in here so the default scenes exercise the same renderer
+    // state as the application instead of adding harness-only coverage rules.
+    viewer.set_screen_px_per_mm(opts.px_per_mm);
 
     libvgcode::GCodeInputData data = path_data;
     viewer.load(std::move(data));
@@ -443,6 +442,62 @@ inline void render_preview_png(const std::filesystem::path& output_path,
     const std::vector<uint8_t> pixels = render_preview_rgba(path_data, eye, center, opts);
     if (!write_png_rgba(output_path, opts.width, opts.height, pixels))
         throw std::runtime_error("failed to write png: " + output_path.string());
+}
+
+struct ImageDifference
+{
+    size_t changed_pixels{ 0 };
+    uint8_t max_channel_delta{ 0 };
+    double mean_channel_delta{ 0.0 };
+};
+
+inline ImageDifference compare_rgba(const std::vector<uint8_t>& expected, const std::vector<uint8_t>& actual)
+{
+    if (expected.size() != actual.size() || expected.size() % 4 != 0)
+        throw std::runtime_error("cannot compare differently sized RGBA images");
+
+    ImageDifference difference;
+    uint64_t total_delta = 0;
+    for (size_t i = 0; i < expected.size(); i += 4) {
+        bool changed = false;
+        for (size_t channel = 0; channel < 4; ++channel) {
+            const uint8_t delta = static_cast<uint8_t>(std::abs(int(expected[i + channel]) - int(actual[i + channel])));
+            difference.max_channel_delta = std::max(difference.max_channel_delta, delta);
+            total_delta += delta;
+            changed = changed || delta != 0;
+        }
+        difference.changed_pixels += changed ? 1 : 0;
+    }
+    difference.mean_channel_delta = static_cast<double>(total_delta) / expected.size();
+    return difference;
+}
+
+// Tight proxy boxes are an optimization only. Their result must agree with
+// the parent polyline SDF; otherwise the local per-edge cap surface becomes a
+// fish-scale seam at every G-code edge. The gentle arc stays within one
+// parent chunk while exercising many differently oriented edge proxies.
+inline ImageDifference compare_tight_proxy_to_parent_chunk()
+{
+    const libvgcode::GCodeInputData path = make_gentle_arc_path(12);
+    const libvgcode::PathVertex& mid_v = path.vertices[path.vertices.size() / 2];
+    const libvgcode::Vec3 center = { mid_v.position[0], mid_v.position[1], extrusion_render_z(mid_v) };
+    const libvgcode::Vec3 radial = normalize({ mid_v.position[0], mid_v.position[1], 0.f });
+    const float bead = std::max(0.5f * mid_v.width, 0.5f * mid_v.height);
+    const libvgcode::Vec3 eye = {
+        center[0] + radial[0] * bead * 7.f,
+        center[1] + radial[1] * bead * 7.f,
+        center[2] + bead * 3.f,
+    };
+
+    RenderOptions opts;
+    opts.width = 768;
+    opts.height = 576;
+    opts.max_chunk_vertices = 24;
+    opts.cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
+    opts.tight_proxy = false;
+    const std::vector<uint8_t> parent = render_preview_rgba(path, eye, center, opts);
+    opts.tight_proxy = true;
+    return compare_rgba(parent, render_preview_rgba(path, eye, center, opts));
 }
 
 // Mean luminance of pixels brighter than the clear color — coverage-sensitive,
@@ -1292,10 +1347,7 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
     er.cross_section      = opts.cross_section;
     er.lod_min_bead_px    = opts.lod_min_bead_px;
     viewer.set_extrusion_render_settings(er);
-    float px_per_mm = opts.px_per_mm;
-    if (px_per_mm <= 0.f && opts.ortho)
-        px_per_mm = static_cast<float>(height) / (2.f * opts.ortho_half_h);
-    viewer.set_screen_px_per_mm(px_per_mm);
+    viewer.set_screen_px_per_mm(opts.px_per_mm);
 
     libvgcode::GCodeInputData data = path_data;
     viewer.load(std::move(data));

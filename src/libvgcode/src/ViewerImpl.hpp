@@ -502,9 +502,9 @@ private:
     //
     unsigned int m_chunk_desc_buf_id{ 0 };
     unsigned int m_chunk_desc_tex_id{ 0 };
-    // Tight overlapping 2-4 edge proxy stream, used when requested by
-    // ExtrusionRenderSettings::tight_proxy. It reuses the segment shader's
-    // chunk-index/descriptor layout, but has many small local SDF unions.
+    // Tight edge-proxy stream, used when requested by
+    // ExtrusionRenderSettings::tight_proxy. It reuses each parent chunk's
+    // index/descriptor so the fragment shader evaluates its full SDF union.
     unsigned int m_tight_proxy_buf_id{ 0 };
     unsigned int m_tight_proxy_tex_id{ 0 };
     unsigned int m_tight_proxy_desc_buf_id{ 0 };
