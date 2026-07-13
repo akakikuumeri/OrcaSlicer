@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <limits>
 #include <numeric>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace libvgcode {
@@ -261,7 +262,7 @@ unsigned int init_shader(const std::string& shader_name, const char* vertex_shad
     glsafe(glAttachShader(shader_id, vs_id));
     glsafe(glAttachShader(shader_id, fs_id));
     // Segment AABB proxy and option markers both feed attribute 0 as position.
-    if (shader_name == "segments" || shader_name == "options"
+    if (shader_name == "segments" || shader_name == "options" || shader_name == "inner_core_depth"
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
         || shader_name == "cog_marker" || shader_name == "tool_marker"
 #endif
@@ -776,6 +777,7 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_segments_shader_id = init_shader("segments", Segments_Vertex_Shader_ES, Segments_Fragment_Shader_ES);
 #else
     m_segments_shader_id = init_shader("segments", Segments_Vertex_Shader, Segments_Fragment_Shader);
+    m_inner_core_depth_shader_id = init_shader("inner_core_depth", InnerCoreDepth_Vertex_Shader, DepthOnly_Fragment_Shader);
 #endif // ENABLE_OPENGL_ES
 
     m_uni_segments_view_matrix_id            = glGetUniformLocation(m_segments_shader_id, "view_matrix");
@@ -784,10 +786,12 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_segments_positions_tex_id          = glGetUniformLocation(m_segments_shader_id, "position_tex");
     m_uni_segments_height_width_angle_tex_id = glGetUniformLocation(m_segments_shader_id, "height_width_angle_tex");
     m_uni_segments_colors_tex_id             = glGetUniformLocation(m_segments_shader_id, "color_tex");
+    m_uni_segments_color_order_tex_id        = glGetUniformLocation(m_segments_shader_id, "color_order_tex");
     m_uni_segments_segment_index_tex_id      = glGetUniformLocation(m_segments_shader_id, "chunk_index_tex");
     m_uni_segments_chunk_desc_tex_id         = glGetUniformLocation(m_segments_shader_id, "chunk_desc_tex");
     m_uni_segments_cap_radius_scale_id       = glGetUniformLocation(m_segments_shader_id, "u_cap_radius_scale");
     m_uni_segments_cross_section_id          = glGetUniformLocation(m_segments_shader_id, "u_cross_section");
+    m_uni_segments_overlap_id                = glGetUniformLocation(m_segments_shader_id, "u_overlap");
     m_uni_segments_rect_chamfer_id           = glGetUniformLocation(m_segments_shader_id, "u_rect_chamfer");
     m_uni_segments_ambient_id                = glGetUniformLocation(m_segments_shader_id, "u_ambient");
     m_uni_segments_diffuse_id                = glGetUniformLocation(m_segments_shader_id, "u_diffuse");
@@ -803,6 +807,8 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_segments_instance_offset_id         = glGetUniformLocation(m_segments_shader_id, "u_instance_offset");
     m_uni_segments_prev_depth_tex_id          = glGetUniformLocation(m_segments_shader_id, "prev_depth_tex");
     m_uni_segments_use_depth_guard_id         = glGetUniformLocation(m_segments_shader_id, "u_use_depth_guard");
+    m_uni_segments_inner_core_depth_tex_id    = glGetUniformLocation(m_segments_shader_id, "inner_core_depth_tex");
+    m_uni_segments_use_inner_core_depth_guard_id = glGetUniformLocation(m_segments_shader_id, "u_use_inner_core_depth_guard");
     m_uni_segments_viewport_origin_id         = glGetUniformLocation(m_segments_shader_id, "u_viewport_origin");
     m_uni_segments_px_per_mm_id               = glGetUniformLocation(m_segments_shader_id, "u_px_per_mm");
     m_uni_segments_fs_camera_position_id     = glGetUniformLocation(m_segments_shader_id, "u_camera_position");
@@ -817,6 +823,27 @@ void ViewerImpl::init(const std::string& opengl_context_version)
            m_uni_segments_height_width_angle_tex_id != -1 &&
            m_uni_segments_colors_tex_id != -1 &&
            m_uni_segments_segment_index_tex_id != -1);
+#ifndef ENABLE_OPENGL_ES
+    assert(m_uni_segments_color_order_tex_id != -1 &&
+           m_uni_segments_overlap_id != -1);
+#endif // ENABLE_OPENGL_ES
+
+#ifndef ENABLE_OPENGL_ES
+    m_uni_inner_core_depth_view_matrix_id = glGetUniformLocation(m_inner_core_depth_shader_id, "view_matrix");
+    m_uni_inner_core_depth_projection_matrix_id = glGetUniformLocation(m_inner_core_depth_shader_id, "projection_matrix");
+    m_uni_inner_core_depth_positions_tex_id = glGetUniformLocation(m_inner_core_depth_shader_id, "position_tex");
+    m_uni_inner_core_depth_height_width_angle_tex_id = glGetUniformLocation(m_inner_core_depth_shader_id, "height_width_angle_tex");
+    m_uni_inner_core_depth_segment_index_tex_id = glGetUniformLocation(m_inner_core_depth_shader_id, "chunk_index_tex");
+    m_uni_inner_core_depth_instance_offset_id = glGetUniformLocation(m_inner_core_depth_shader_id, "u_instance_offset");
+
+    glcheck();
+    assert(m_uni_inner_core_depth_view_matrix_id != -1 &&
+           m_uni_inner_core_depth_projection_matrix_id != -1 &&
+           m_uni_inner_core_depth_positions_tex_id != -1 &&
+           m_uni_inner_core_depth_height_width_angle_tex_id != -1 &&
+           m_uni_inner_core_depth_segment_index_tex_id != -1 &&
+           m_uni_inner_core_depth_instance_offset_id != -1);
+#endif // ENABLE_OPENGL_ES
 
     // Unit-cube AABB proxy for SDF capsule raymarching.
     m_segment_template.init();
@@ -907,6 +934,12 @@ void ViewerImpl::shutdown()
         glsafe(glDeleteProgram(m_options_shader_id));
         m_options_shader_id = 0;
     }
+#ifndef ENABLE_OPENGL_ES
+    if (m_inner_core_depth_shader_id != 0) {
+        glsafe(glDeleteProgram(m_inner_core_depth_shader_id));
+        m_inner_core_depth_shader_id = 0;
+    }
+#endif // ENABLE_OPENGL_ES
     if (m_segments_shader_id != 0) {
         glsafe(glDeleteProgram(m_segments_shader_id));
         m_segments_shader_id = 0;
@@ -926,6 +959,12 @@ void ViewerImpl::reset()
     m_travels_time = { 0.0f, 0.0f };
     m_vertices.clear();
     m_vertices_colors.clear();
+    m_vertices_color_orders.clear();
+    m_positions_cpu.clear();
+    m_hwa_cpu.clear();
+    m_render_vertex_sources.clear();
+    m_collinear_render_runs.clear();
+    m_collinear_run_at_source_edge.clear();
     m_valid_lines_bitset.clear();
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     m_cog_marker.reset();
@@ -952,16 +991,19 @@ void ViewerImpl::reset()
     delete_textures(m_depth_guard_snapshot_tex_id);
     m_depth_guard_snapshot_w = 0;
     m_depth_guard_snapshot_h = 0;
+    delete_textures(m_inner_core_depth_snapshot_tex_id);
+    m_inner_core_depth_snapshot_w = 0;
+    m_inner_core_depth_snapshot_h = 0;
     delete_textures(m_enabled_segments_tex_id);
     delete_buffers(m_enabled_segments_buf_id);
     delete_textures(m_colors_tex_id);
     delete_buffers(m_colors_buf_id);
+    delete_textures(m_color_order_tex_id);
+    delete_buffers(m_color_order_buf_id);
     delete_textures(m_heights_widths_angles_tex_id);
     delete_buffers(m_heights_widths_angles_buf_id);
     delete_textures(m_positions_tex_id);
     delete_buffers(m_positions_buf_id);
-    m_positions_cpu.clear();
-    m_hwa_cpu.clear();
 #endif // ENABLE_OPENGL_ES
     m_edge_length_mm.clear();
 }
@@ -1294,16 +1336,139 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
         m_edge_length_mm[i] = position_distance_mm(m_vertices[i], m_vertices[i + 1]);
     }
 
+    // Keep the G-code vertex stream untouched for statistics, selection and
+    // intra-layer playback. For the renderer only, fold a run of exactly
+    // collinear, visually identical G1 extrusions into one edge. Slicers often
+    // split a long infill or wall into many short G1s (and the processor adds
+    // zero-length duplicate vertices between them); evaluating every one as a
+    // separate tight proxy is pure overhead. The conservative property checks
+    // below deliberately retain any speed/flow/colour/geometry transition.
+    m_render_vertex_sources.resize(m_vertices.size());
+    std::iota(m_render_vertex_sources.begin(), m_render_vertex_sources.end(), 0u);
+    m_collinear_render_runs.clear();
+    m_collinear_run_at_source_edge.assign(m_vertices.size(), 0u);
+
+    const auto same_float = [](float a, float b) {
+        return std::abs(a - b) <= 1e-5f * std::max({ 1.0f, std::abs(a), std::abs(b) });
+    };
+    const auto same_render_properties = [&](const PathVertex& a, const PathVertex& b) {
+        return a.type == b.type && a.role == b.role && a.layer_id == b.layer_id &&
+               a.extruder_id == b.extruder_id && a.color_id == b.color_id &&
+               same_float(a.height, b.height) && same_float(a.width, b.width) &&
+               same_float(a.feedrate, b.feedrate) && same_float(a.actual_feedrate, b.actual_feedrate) &&
+               same_float(a.mm3_per_mm, b.mm3_per_mm) && same_float(a.fan_speed, b.fan_speed) &&
+               same_float(a.temperature, b.temperature) && same_float(a.pressure_advance, b.pressure_advance) &&
+               same_float(a.acceleration, b.acceleration) && same_float(a.jerk, b.jerk);
+    };
+    const auto is_real_extrusion_edge = [&](uint32_t edge) {
+        return edge + 1 < m_vertices.size() && m_valid_lines_bitset[edge] &&
+               m_vertices[edge].type == EMoveType::Extrude &&
+               m_vertices[edge + 1].type == EMoveType::Extrude &&
+               m_edge_length_mm[edge] >= EXTRUSION_JUNCTION_EPSILON_MM;
+    };
+    const auto edges_connect = [&](uint32_t previous, uint32_t next) {
+        if (!is_real_extrusion_edge(previous) || !is_real_extrusion_edge(next) ||
+            next < previous + 1 ||
+            position_distance_mm(m_vertices[previous + 1], m_vertices[next]) >= EXTRUSION_JUNCTION_EPSILON_MM ||
+            !extrusion_polyline_continues(next, m_vertices, m_valid_lines_bitset))
+            return false;
+        for (uint32_t i = previous + 1; i < next; ++i) {
+            if (m_vertices[i].type != EMoveType::Extrude ||
+                m_edge_length_mm[i] >= EXTRUSION_JUNCTION_EPSILON_MM)
+                return false;
+        }
+        return true;
+    };
+    const auto same_straight_direction = [&](uint32_t first, uint32_t second) {
+        const Vec3 a = { m_positions_cpu[first + 1][0] - m_positions_cpu[first][0],
+                         m_positions_cpu[first + 1][1] - m_positions_cpu[first][1],
+                         m_positions_cpu[first + 1][2] - m_positions_cpu[first][2] };
+        const Vec3 b = { m_positions_cpu[second + 1][0] - m_positions_cpu[second][0],
+                         m_positions_cpu[second + 1][1] - m_positions_cpu[second][1],
+                         m_positions_cpu[second + 1][2] - m_positions_cpu[second][2] };
+        const float a2 = dot(a, a);
+        const float b2 = dot(b, b);
+        const float ab = dot(a, b);
+        const Vec3 cross_ab = { a[1] * b[2] - a[2] * b[1],
+                                a[2] * b[0] - a[0] * b[2],
+                                a[0] * b[1] - a[1] * b[0] };
+        // 0.05 degrees tolerates G-code decimal rounding, but is far tighter
+        // than the normal 20 degree polyline-chunk bend threshold.
+        constexpr float COLLINEAR_SINE = 8.726645e-4f;
+        return ab > 0.0f && dot(cross_ab, cross_ab) <= COLLINEAR_SINE * COLLINEAR_SINE * a2 * b2;
+    };
+
+    std::vector<uint32_t> real_extrusion_edges;
+    real_extrusion_edges.reserve(m_vertices.size());
+    for (uint32_t i = 0; i + 1 < m_vertices.size(); ++i) {
+        if (is_real_extrusion_edge(i))
+            real_extrusion_edges.push_back(i);
+    }
+
+    const auto append_render_vertex = [&](uint32_t source_vertex) {
+        m_positions_cpu.push_back(m_positions_cpu[source_vertex]);
+        m_hwa_cpu.push_back(m_hwa_cpu[source_vertex]);
+        m_render_vertex_sources.push_back(source_vertex);
+    };
+    for (size_t first_edge_index = 0; first_edge_index < real_extrusion_edges.size();) {
+        const uint32_t first_edge = real_extrusion_edges[first_edge_index];
+        const PathVertex& first_vertex = m_vertices[first_edge];
+        size_t last_edge_index = first_edge_index;
+
+        if (same_render_properties(first_vertex, m_vertices[first_edge + 1])) {
+            while (last_edge_index + 1 < real_extrusion_edges.size()) {
+                const uint32_t previous = real_extrusion_edges[last_edge_index];
+                const uint32_t next = real_extrusion_edges[last_edge_index + 1];
+                if (!edges_connect(previous, next) || !same_straight_direction(previous, next) ||
+                    !same_render_properties(first_vertex, m_vertices[next]) ||
+                    !same_render_properties(first_vertex, m_vertices[next + 1]))
+                    break;
+                ++last_edge_index;
+            }
+        }
+
+        if (last_edge_index == first_edge_index) {
+            ++first_edge_index;
+            continue;
+        }
+
+        const uint32_t last_edge = real_extrusion_edges[last_edge_index];
+        const bool has_before = first_edge_index > 0 &&
+                                edges_connect(real_extrusion_edges[first_edge_index - 1], first_edge);
+        const bool has_after = last_edge_index + 1 < real_extrusion_edges.size() &&
+                               edges_connect(last_edge, real_extrusion_edges[last_edge_index + 1]);
+
+        if (has_before)
+            append_render_vertex(real_extrusion_edges[first_edge_index - 1]);
+        const uint32_t render_start = static_cast<uint32_t>(m_positions_cpu.size());
+        append_render_vertex(first_edge);
+        append_render_vertex(last_edge + 1);
+        if (has_after)
+            append_render_vertex(real_extrusion_edges[last_edge_index + 1] + 1);
+
+        CollinearRenderRun run;
+        run.first_source_edge = first_edge;
+        run.last_source_edge = last_edge;
+        run.source_edge_count = static_cast<uint32_t>(last_edge_index - first_edge_index + 1);
+        run.render_start = render_start;
+        run.extension_bits = (has_before ? 1u : 0u) | (has_after ? (1u << 3u) : 0u);
+        const uint32_t run_id = static_cast<uint32_t>(m_collinear_render_runs.size() + 1);
+        for (size_t edge_index = first_edge_index; edge_index <= last_edge_index; ++edge_index)
+            m_collinear_run_at_source_edge[real_extrusion_edges[edge_index]] = run_id;
+        m_collinear_render_runs.push_back(run);
+        first_edge_index = last_edge_index + 1;
+    }
+
     if (!positions.empty()) {
 #ifdef ENABLE_OPENGL_ES
-        m_texture_data.init(positions.size());
+        m_texture_data.init(m_positions_cpu.size());
         // create and fill position textures
-        m_texture_data.set_positions(positions);
+        m_texture_data.set_positions(m_positions_cpu);
         // create and fill height, width and angle textures
-        m_texture_data.set_heights_widths_angles(heights_widths_angles);
+        m_texture_data.set_heights_widths_angles(m_hwa_cpu);
 #else
-        m_positions_tex_size = positions.size() * sizeof(Vec3);
-        m_height_width_angle_tex_size = heights_widths_angles.size() * sizeof(Vec3);
+        m_positions_tex_size = m_positions_cpu.size() * sizeof(Vec4);
+        m_height_width_angle_tex_size = m_hwa_cpu.size() * sizeof(Vec4);
 
         int old_bound_texture = 0;
         glsafe(glGetIntegerv(GL_TEXTURE_BINDING_BUFFER, &old_bound_texture));
@@ -1311,14 +1476,14 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
         // create and fill positions buffer
         glsafe(glGenBuffers(1, &m_positions_buf_id));
         glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_positions_buf_id));
-        glsafe(glBufferData(GL_TEXTURE_BUFFER, positions.size() * sizeof(Vec4), positions.data(), GL_STATIC_DRAW));
+        glsafe(glBufferData(GL_TEXTURE_BUFFER, m_positions_cpu.size() * sizeof(Vec4), m_positions_cpu.data(), GL_STATIC_DRAW));
         glsafe(glGenTextures(1, &m_positions_tex_id));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_positions_tex_id));
 
         // create and fill height, width and angles buffer
         glsafe(glGenBuffers(1, &m_heights_widths_angles_buf_id));
         glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_heights_widths_angles_buf_id));
-        glsafe(glBufferData(GL_TEXTURE_BUFFER, heights_widths_angles.size() * sizeof(Vec4), heights_widths_angles.data(), GL_DYNAMIC_DRAW));
+        glsafe(glBufferData(GL_TEXTURE_BUFFER, m_hwa_cpu.size() * sizeof(Vec4), m_hwa_cpu.data(), GL_DYNAMIC_DRAW));
         glsafe(glGenTextures(1, &m_heights_widths_angles_tex_id));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_heights_widths_angles_tex_id));
 
@@ -1327,6 +1492,12 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
         glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_colors_buf_id));
         glsafe(glGenTextures(1, &m_colors_tex_id));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_colors_tex_id));
+
+        // First-appearance colour ranks are uploaded with the display colours.
+        glsafe(glGenBuffers(1, &m_color_order_buf_id));
+        glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_color_order_buf_id));
+        glsafe(glGenTextures(1, &m_color_order_tex_id));
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_color_order_tex_id));
 
         // create (but do not fill) enabled segments buffer (data is set in update_enabled_entities())
         glsafe(glGenBuffers(1, &m_enabled_segments_buf_id));
@@ -1630,6 +1801,34 @@ void ViewerImpl::update_enabled_entities()
         edge_starts.push_back({ static_cast<uint32_t>(i) });
     }
 
+    // Use a coalesced render edge only when its entire original G-code run is
+    // visible. During intra-layer playback a partially revealed run keeps its
+    // original edges, so the timeline remains exact instead of showing future
+    // toolpath prematurely.
+    std::vector<const CollinearRenderRun*> active_collinear_runs;
+    if (!m_collinear_render_runs.empty()) {
+        std::vector<EdgeStart> uncoalesced_edges;
+        uncoalesced_edges.reserve(edge_starts.size());
+        for (size_t e = 0; e < edge_starts.size();) {
+            const uint32_t source_edge = edge_starts[e].idx;
+            const uint32_t run_lookup = source_edge < m_collinear_run_at_source_edge.size()
+                ? m_collinear_run_at_source_edge[source_edge] : 0u;
+            if (run_lookup != 0u) {
+                const CollinearRenderRun& run = m_collinear_render_runs[run_lookup - 1u];
+                const size_t run_end = e + run.source_edge_count;
+                if (source_edge == run.first_source_edge && run_end <= edge_starts.size() &&
+                    edge_starts[run_end - 1].idx == run.last_source_edge) {
+                    active_collinear_runs.push_back(&run);
+                    e = run_end;
+                    continue;
+                }
+            }
+            uncoalesced_edges.push_back(edge_starts[e]);
+            ++e;
+        }
+        edge_starts = std::move(uncoalesced_edges);
+    }
+
     const uint32_t max_chunk_vertices = static_cast<uint32_t>(std::clamp(
         m_settings.extrusion_render.max_chunk_vertices, 1, static_cast<int>(MAX_CHUNK_VERTICES_HARD)));
 
@@ -1749,6 +1948,12 @@ void ViewerImpl::update_enabled_entities()
         emit_chunk(start, count, ext_bits, start);
     }
 
+    // These have a core count of two no matter how many source G1 moves they
+    // replace, so Max chunk vertices remains a bound on generic curved/path
+    // chunks without needlessly splitting a mathematically identical line.
+    for (const CollinearRenderRun* run : active_collinear_runs)
+        emit_chunk(run->render_start, 2u, run->extension_bits, run->render_start);
+
 #ifndef ENABLE_OPENGL_ES
     // Depth-guard (see render_segments) needs top-down chunks only when more
     // than one draw bucket will be submitted. Avoid an O(n log n) sort during
@@ -1800,7 +2005,13 @@ void ViewerImpl::update_enabled_entities()
             const uint32_t first_edge = chunk[0];
             const uint32_t last_edge = chunk[0] + chunk[1] - 2;
             for (uint32_t edge = first_edge; edge <= last_edge; ++edge) {
-                if (m_edge_length_mm[edge] < EXTRUSION_JUNCTION_EPSILON_MM)
+                const Vec4& a = m_positions_cpu[edge];
+                const Vec4& b = m_positions_cpu[edge + 1];
+                const float dx = b[0] - a[0];
+                const float dy = b[1] - a[1];
+                const float dz = b[2] - a[2];
+                if (dx * dx + dy * dy + dz * dz <
+                    EXTRUSION_JUNCTION_EPSILON_MM * EXTRUSION_JUNCTION_EPSILON_MM)
                     continue;
                 const uint32_t proxy_bits = (edge << 6u) | (chunk[2] & 0x3fu);
                 tight_proxies.push_back({ chunk[0], chunk[1], proxy_bits, chunk[3] | 0x80000000u });
@@ -1879,12 +2090,15 @@ void ViewerImpl::update_colors_texture()
 
     // Based on current settings and slider position, we might want to render some
     // vertices as dark grey. Use either that or the normal color (from the cache).
-    std::vector<float> colors(m_vertices_colors.size());
-    assert(colors.size() == m_vertices.size() && m_vertices_colors.size() == m_vertices.size());
-    for (size_t i=0; i<m_vertices.size(); ++i)
-        colors[i] = (color_top_layer_only && m_vertices[i].layer_id < top_layer_id &&
-                    (!m_settings.spiral_vase_mode || i != m_view_range.get_enabled()[0])) ?
-                    encode_color(DUMMY_COLOR) : m_vertices_colors[i];
+    std::vector<float> colors(m_render_vertex_sources.size());
+    assert(m_vertices_colors.size() == m_vertices.size());
+    for (size_t i = 0; i < colors.size(); ++i) {
+        const size_t source = m_render_vertex_sources[i];
+        assert(source < m_vertices.size());
+        colors[i] = (color_top_layer_only && m_vertices[source].layer_id < top_layer_id &&
+                    (!m_settings.spiral_vase_mode || source != m_view_range.get_enabled()[0])) ?
+                    encode_color(DUMMY_COLOR) : m_vertices_colors[source];
+    }
 
     #ifdef ENABLE_OPENGL_ES
         if (!colors.empty())
@@ -1896,6 +2110,23 @@ void ViewerImpl::update_colors_texture()
         // update gpu buffer for colors
         glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_colors_buf_id));
         glsafe(glBufferData(GL_TEXTURE_BUFFER, colors.size() * sizeof(float), colors.data(), GL_STATIC_DRAW));
+
+        if (m_settings.extrusion_render.overlap == EExtrusionOverlap::NewOnTop) {
+            // Keep a colour's depth rank stable for the complete G-code. When
+            // the top-layer-only view dims an earlier path to DUMMY_COLOR, it
+            // deliberately receives rank zero so identical dimmed paths meet
+            // at exactly the same depth.
+            std::vector<float> color_orders(colors.size(), 0.0f);
+            for (size_t i = 0; i < colors.size(); ++i) {
+                const size_t source = m_render_vertex_sources[i];
+                color_orders[i] = colors[i] == m_vertices_colors[source] ? m_vertices_color_orders[source] : 0.0f;
+            }
+
+            m_color_order_tex_size = color_orders.size() * sizeof(float);
+            glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_color_order_buf_id));
+            glsafe(glBufferData(GL_TEXTURE_BUFFER, color_orders.size() * sizeof(float),
+                color_orders.empty() ? nullptr : color_orders.data(), GL_STATIC_DRAW));
+        }
         glsafe(glBindBuffer(GL_TEXTURE_BUFFER, 0));
     #endif // ENABLE_OPENGL_ES
 }
@@ -1925,14 +2156,35 @@ void ViewerImpl::update_colors()
     for (size_t i = 0; i < m_vertices.size(); ++i)
         m_vertices_colors[i] = encode_color(get_vertex_color(m_vertices[i]));
 
+    m_vertices_color_orders.resize(m_vertices_colors.size(), 0.0f);
+    std::unordered_map<uint32_t, size_t> first_seen_colors;
+    first_seen_colors.reserve(std::min<size_t>(m_vertices_colors.size(), 256));
+    for (size_t i = 0; i < m_vertices_colors.size(); ++i) {
+        const uint32_t color = static_cast<uint32_t>(m_vertices_colors[i]);
+        const auto [it, inserted] = first_seen_colors.emplace(color, first_seen_colors.size());
+        m_vertices_color_orders[i] = static_cast<float>(it->second);
+    }
+    if (first_seen_colors.size() > 1) {
+        const float scale = 0.001f / static_cast<float>(first_seen_colors.size() - 1);
+        for (float& color_order : m_vertices_color_orders)
+            color_order *= scale;
+    }
+
     update_colors_texture();
     m_settings.update_colors = false;
 }
 
 void ViewerImpl::render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix)
 {
-    if (m_frame_profiling_enabled)
+    if (m_frame_profiling_enabled) {
         m_last_frame_profile = {};
+#ifndef ENABLE_OPENGL_ES
+        // The preceding profiled frame resolves its queries before returning.
+        // Starting a new one with live queries would make its result ambiguous.
+        assert(m_frame_profile_queries.empty());
+        m_frame_profile_uses_gpu_timers = false;
+#endif // ENABLE_OPENGL_ES
+    }
 
     if (m_settings.update_view_full_range)
         update_view_full_range();
@@ -1948,11 +2200,26 @@ void ViewerImpl::render(const Mat4x4& view_matrix, const Mat4x4& projection_matr
     render_segments(view_matrix, projection_matrix, camera_position);
 
     const auto options_begin = std::chrono::steady_clock::now();
+#ifndef ENABLE_OPENGL_ES
+    if (m_frame_profiling_enabled && m_frame_profile_uses_gpu_timers) {
+        glsafe(glGenQueries(1, &m_frame_profile_options_query));
+        m_frame_profile_queries.push_back(m_frame_profile_options_query);
+        glsafe(glBeginQuery(GL_TIME_ELAPSED, m_frame_profile_options_query));
+    }
+#endif // ENABLE_OPENGL_ES
     render_options(view_matrix, projection_matrix);
     if (m_frame_profiling_enabled) {
-        glsafe(glFinish());
-        m_last_frame_profile.options_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - options_begin).count();
+#ifndef ENABLE_OPENGL_ES
+        if (m_frame_profile_uses_gpu_timers) {
+            glsafe(glEndQuery(GL_TIME_ELAPSED));
+            resolve_frame_profile_queries();
+        } else
+#endif // ENABLE_OPENGL_ES
+        {
+            glsafe(glFinish());
+            m_last_frame_profile.options_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - options_begin).count();
+        }
     }
 
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
@@ -2104,11 +2371,14 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
 {
     const int old_max_chunk = m_settings.extrusion_render.max_chunk_vertices;
     const float old_cap_radius_scale = m_settings.extrusion_render.cap_radius_scale;
+    const EExtrusionOverlap old_overlap = m_settings.extrusion_render.overlap;
     m_settings.extrusion_render = settings;
     m_settings.extrusion_render.raymarch_steps = std::clamp(m_settings.extrusion_render.raymarch_steps, 6, 32);
     m_settings.extrusion_render.max_chunk_vertices = std::clamp(m_settings.extrusion_render.max_chunk_vertices, 1,
         static_cast<int>(MAX_CHUNK_VERTICES_HARD));
     m_settings.extrusion_render.cap_radius_scale = std::clamp(m_settings.extrusion_render.cap_radius_scale, 0.25f, 4.0f);
+    m_settings.extrusion_render.overlap = static_cast<EExtrusionOverlap>(std::clamp(
+        static_cast<int>(m_settings.extrusion_render.overlap), 0, 2));
     m_settings.extrusion_render.rect_chamfer = std::clamp(m_settings.extrusion_render.rect_chamfer, 0.0f, 1.0f);
     m_settings.extrusion_render.ambient   = std::clamp(m_settings.extrusion_render.ambient,   0.0f, 1.0f);
     m_settings.extrusion_render.diffuse   = std::clamp(m_settings.extrusion_render.diffuse,   0.0f, 2.0f);
@@ -2126,6 +2396,46 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
         // Apply immediately so the slider is noticeable without waiting for the next render flag flush.
         update_enabled_entities();
     }
+    if (old_overlap != m_settings.extrusion_render.overlap)
+        update_colors_texture();
+}
+
+void ViewerImpl::resolve_frame_profile_queries()
+{
+#ifndef ENABLE_OPENGL_ES
+    if (!m_frame_profile_uses_gpu_timers)
+        return;
+
+    auto elapsed_ms = [](unsigned int query) {
+        GLuint64 elapsed_ns = 0;
+        glsafe(glGetQueryObjectui64v(query, GL_QUERY_RESULT, &elapsed_ns));
+        return static_cast<double>(elapsed_ns) * 1e-6;
+    };
+
+    m_last_frame_profile.inner_core_depth_ms = m_frame_profile_inner_core_query != 0 ?
+        elapsed_ms(m_frame_profile_inner_core_query) : 0.0;
+    m_last_frame_profile.depth_snapshot_ms = 0.0;
+    m_last_frame_profile.nearest_bucket_ms = 0.0;
+    m_last_frame_profile.guarded_buckets_ms = 0.0;
+    for (size_t group = 0; group < m_frame_profile_group_queries.size(); ++group) {
+        const double group_ms = elapsed_ms(m_frame_profile_group_queries[group]);
+        if (m_last_frame_profile.buckets[group].first_bucket == 0)
+            m_last_frame_profile.nearest_bucket_ms += group_ms;
+        else
+            m_last_frame_profile.guarded_buckets_ms += group_ms;
+        m_last_frame_profile.buckets[group].render_ms = group_ms;
+    }
+    m_last_frame_profile.options_ms = m_frame_profile_options_query != 0 ?
+        elapsed_ms(m_frame_profile_options_query) : 0.0;
+
+    if (!m_frame_profile_queries.empty())
+        glsafe(glDeleteQueries(static_cast<GLsizei>(m_frame_profile_queries.size()), m_frame_profile_queries.data()));
+    m_frame_profile_queries.clear();
+    m_frame_profile_group_queries.clear();
+    m_frame_profile_inner_core_query = 0;
+    m_frame_profile_options_query = 0;
+    m_frame_profile_uses_gpu_timers = false;
+#endif // ENABLE_OPENGL_ES
 }
 
 void ViewerImpl::set_retract_marker_settings(const RetractMarkerSettings& settings)
@@ -2150,6 +2460,18 @@ float ViewerImpl::get_estimated_time_at(size_t id) const
 {
     return std::accumulate(m_vertices.begin(), m_vertices.begin() + id + 1, 0.0f, 
         [this](float a, const PathVertex& v) { return a + v.times[static_cast<size_t>(m_settings.time_mode)]; });
+}
+
+bool ViewerImpl::get_coalesced_render_run(size_t source_edge, Interval& source_edges) const
+{
+    if (source_edge >= m_collinear_run_at_source_edge.size())
+        return false;
+    const uint32_t run_lookup = m_collinear_run_at_source_edge[source_edge];
+    if (run_lookup == 0u)
+        return false;
+    const CollinearRenderRun& run = m_collinear_render_runs[run_lookup - 1u];
+    source_edges = { run.first_source_edge, run.last_source_edge };
+    return true;
 }
 
 Color ViewerImpl::get_vertex_color(const PathVertex& v) const
@@ -2392,6 +2714,7 @@ size_t ViewerImpl::get_used_gpu_memory() const
     ret += m_positions_tex_size;
     ret += m_height_width_angle_tex_size;
     ret += m_colors_tex_size;
+    ret += m_color_order_tex_size;
     ret += m_enabled_segments_tex_size;
     ret += m_enabled_options_tex_size;
     ret += m_chunk_desc_tex_size;
@@ -2630,6 +2953,8 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glUniform1i(m_uni_segments_positions_tex_id, 0));
     glsafe(glUniform1i(m_uni_segments_height_width_angle_tex_id, 1));
     glsafe(glUniform1i(m_uni_segments_colors_tex_id, 2));
+    if (m_uni_segments_color_order_tex_id != -1)
+        glsafe(glUniform1i(m_uni_segments_color_order_tex_id, 7));
     glsafe(glUniform1i(m_uni_segments_segment_index_tex_id, 3));
     if (m_uni_segments_chunk_desc_tex_id != -1)
         glsafe(glUniform1i(m_uni_segments_chunk_desc_tex_id, 4));
@@ -2642,6 +2967,8 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     const int ray_steps = std::clamp(er.raymarch_steps, 8, 40);
     glsafe(glUniform1f(m_uni_segments_cap_radius_scale_id, er.cap_radius_scale));
     glsafe(glUniform1i(m_uni_segments_cross_section_id, static_cast<int>(er.cross_section)));
+    if (m_uni_segments_overlap_id != -1)
+        glsafe(glUniform1i(m_uni_segments_overlap_id, static_cast<int>(er.overlap)));
     if (m_uni_segments_rect_chamfer_id != -1)
         glsafe(glUniform1f(m_uni_segments_rect_chamfer_id, er.rect_chamfer));
     glsafe(glUniform1f(m_uni_segments_ambient_id, er.ambient));
@@ -2719,6 +3046,14 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, use_tight_proxy ? m_tight_proxy_desc_tex_id : m_chunk_desc_tex_id));
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, use_tight_proxy ? m_tight_proxy_desc_buf_id : m_chunk_desc_buf_id));
 
+    int curr_bound_tex7 = 0;
+    glsafe(glActiveTexture(GL_TEXTURE7));
+    glsafe(glGetIntegerv(GL_TEXTURE_BINDING_BUFFER, &curr_bound_tex7));
+    if (er.overlap == EExtrusionOverlap::NewOnTop && m_color_order_tex_size != 0) {
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_color_order_tex_id));
+        glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32F, m_color_order_buf_id));
+    }
+
     // Depth-guard: chunks are sorted top-down (update_enabled_entities), so
     // draw them in fixed-size buckets, nearest-first. From the 2nd bucket on,
     // snapshot the depth buffer resolved by all earlier (nearer) buckets and
@@ -2729,6 +3064,9 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     int curr_bound_tex5 = 0;
     glsafe(glActiveTexture(GL_TEXTURE5));
     glsafe(glGetIntegerv(GL_TEXTURE_BINDING_2D, &curr_bound_tex5));
+    int curr_bound_tex6 = 0;
+    glsafe(glActiveTexture(GL_TEXTURE6));
+    glsafe(glGetIntegerv(GL_TEXTURE_BINDING_2D, &curr_bound_tex6));
 
     GLint viewport[4] = { 0, 0, 0, 0 };
     glsafe(glGetIntegerv(GL_VIEWPORT, viewport));
@@ -2749,15 +3087,130 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         m_depth_guard_snapshot_w = viewport[2];
         m_depth_guard_snapshot_h = viewport[3];
     }
+
+    // Global conservative depth: draw one shrunken old-preview-style diamond
+    // tube per edge, then copy its resolved depth. The core is a strict subset
+    // of the detailed SDF beads, so it is safe both as initial scene depth and
+    // as a guard texture. Keep debug proxy views untouched.
+    const bool use_inner_core_depth = use_tight_proxy && er.inner_core_depth_guard &&
+        m_fragment_profile_mode == 0 && bucket_count > 0;
+#ifndef ENABLE_OPENGL_ES
+    size_t frame_profile_group_size = 1;
+    // GL_ARB_timer_query is widely available on the 3.2 compatibility
+    // contexts used by the application, even though GL_TIME_ELAPSED did not
+    // become core until 3.3. GLAD resolves the 64-bit result entry point only
+    // when that capability is present.
+    if (m_frame_profiling_enabled && glad_glGetQueryObjectui64v != nullptr) {
+        // A timer around every copy and draw perturbs the driver more than the
+        // work being measured. Profile at most twelve contiguous depth ranges;
+        // each range still contains the real snapshots and SDF draws in order.
+        constexpr size_t MAX_PROFILE_GROUPS = 12;
+        frame_profile_group_size = std::max<size_t>(1, (bucket_count + MAX_PROFILE_GROUPS - 1) / MAX_PROFILE_GROUPS);
+        const size_t group_count = (bucket_count + frame_profile_group_size - 1) / frame_profile_group_size;
+        const size_t query_count = (use_inner_core_depth ? 1 : 0) + group_count;
+        m_frame_profile_queries.resize(query_count);
+        if (query_count != 0)
+            glsafe(glGenQueries(static_cast<GLsizei>(query_count), m_frame_profile_queries.data()));
+        size_t query_index = 0;
+        auto next_query = [&]() { return m_frame_profile_queries[query_index++]; };
+        m_frame_profile_inner_core_query = use_inner_core_depth ? next_query() : 0;
+        m_frame_profile_group_queries.resize(group_count);
+        for (unsigned int& query : m_frame_profile_group_queries)
+            query = next_query();
+        assert(query_index == query_count);
+        m_frame_profile_uses_gpu_timers = true;
+    }
+#endif // ENABLE_OPENGL_ES
+    if (use_inner_core_depth && (m_inner_core_depth_snapshot_tex_id == 0 ||
+        m_inner_core_depth_snapshot_w != viewport[2] || m_inner_core_depth_snapshot_h != viewport[3])) {
+        delete_textures(m_inner_core_depth_snapshot_tex_id);
+        glsafe(glGenTextures(1, &m_inner_core_depth_snapshot_tex_id));
+        glsafe(glBindTexture(GL_TEXTURE_2D, m_inner_core_depth_snapshot_tex_id));
+        glsafe(glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, viewport[2], viewport[3], 0,
+            GL_DEPTH_COMPONENT, GL_FLOAT, nullptr));
+        glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+        glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+        glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+        glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+        m_inner_core_depth_snapshot_w = viewport[2];
+        m_inner_core_depth_snapshot_h = viewport[3];
+    }
+
+    if (use_inner_core_depth) {
+        std::array<GLboolean, 4> curr_color_mask = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+        glsafe(glGetBooleanv(GL_COLOR_WRITEMASK, curr_color_mask.data()));
+        GLboolean curr_depth_mask = GL_TRUE;
+        glsafe(glGetBooleanv(GL_DEPTH_WRITEMASK, &curr_depth_mask));
+        const bool curr_depth_test = glIsEnabled(GL_DEPTH_TEST);
+        const auto inner_core_begin = std::chrono::steady_clock::now();
+#ifndef ENABLE_OPENGL_ES
+        if (m_frame_profile_uses_gpu_timers)
+            glsafe(glBeginQuery(GL_TIME_ELAPSED, m_frame_profile_inner_core_query));
+#endif // ENABLE_OPENGL_ES
+
+        glsafe(glEnable(GL_DEPTH_TEST));
+        glsafe(glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE));
+        glsafe(glDepthMask(GL_TRUE));
+        glsafe(glUseProgram(m_inner_core_depth_shader_id));
+        glsafe(glUniform1i(m_uni_inner_core_depth_positions_tex_id, 0));
+        glsafe(glUniform1i(m_uni_inner_core_depth_height_width_angle_tex_id, 1));
+        glsafe(glUniform1i(m_uni_inner_core_depth_segment_index_tex_id, 3));
+        glsafe(glUniform1i(m_uni_inner_core_depth_instance_offset_id, 0));
+        glsafe(glUniformMatrix4fv(m_uni_inner_core_depth_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
+        glsafe(glUniformMatrix4fv(m_uni_inner_core_depth_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
+        m_segment_template.render_diamond(m_tight_proxy_count);
+
+        glsafe(glActiveTexture(GL_TEXTURE6));
+        glsafe(glBindTexture(GL_TEXTURE_2D, m_inner_core_depth_snapshot_tex_id));
+        glsafe(glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport[0], viewport[1], viewport[2], viewport[3]));
+        if (m_frame_profiling_enabled) {
+#ifndef ENABLE_OPENGL_ES
+            if (m_frame_profile_uses_gpu_timers)
+                glsafe(glEndQuery(GL_TIME_ELAPSED));
+            else
+#endif // ENABLE_OPENGL_ES
+            {
+            glsafe(glFinish());
+            m_last_frame_profile.inner_core_depth_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - inner_core_begin).count();
+            }
+        }
+
+        glsafe(glDepthMask(curr_depth_mask));
+        glsafe(glColorMask(curr_color_mask[0], curr_color_mask[1], curr_color_mask[2], curr_color_mask[3]));
+        if (!curr_depth_test)
+            glsafe(glDisable(GL_DEPTH_TEST));
+        glsafe(glUseProgram(m_segments_shader_id));
+    }
+
     if (m_uni_segments_prev_depth_tex_id != -1)
         glsafe(glUniform1i(m_uni_segments_prev_depth_tex_id, 5));
+    if (m_uni_segments_inner_core_depth_tex_id != -1)
+        glsafe(glUniform1i(m_uni_segments_inner_core_depth_tex_id, 6));
+    if (m_uni_segments_use_inner_core_depth_guard_id != -1)
+        glsafe(glUniform1f(m_uni_segments_use_inner_core_depth_guard_id, use_inner_core_depth ? 1.0f : 0.0f));
     if (m_uni_segments_viewport_origin_id != -1)
         glsafe(glUniform2i(m_uni_segments_viewport_origin_id, viewport[0], viewport[1]));
 
     if (m_frame_profiling_enabled) {
-        glsafe(glFinish());
-        m_last_frame_profile.segment_setup_ms = std::chrono::duration<double, std::milli>(
+#ifndef ENABLE_OPENGL_ES
+        if (!m_frame_profile_uses_gpu_timers)
+            glsafe(glFinish());
+#endif // ENABLE_OPENGL_ES
+        const double total_setup_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - setup_begin).count();
+        m_last_frame_profile.segment_setup_ms = std::max(0.0, total_setup_ms -
+            m_last_frame_profile.inner_core_depth_ms);
+        m_last_frame_profile.buckets.reserve(bucket_count);
+#ifndef ENABLE_OPENGL_ES
+        if (m_frame_profile_uses_gpu_timers) {
+            const size_t group_count = m_frame_profile_group_queries.size();
+            for (size_t group = 0; group < group_count; ++group) {
+                const size_t first = group * frame_profile_group_size;
+                m_last_frame_profile.buckets.push_back({ first, std::min(first + frame_profile_group_size, bucket_count), 0, 0.0, 0.0 });
+            }
+        }
+#endif // ENABLE_OPENGL_ES
     }
 
     for (size_t bucket = 0; bucket < bucket_count; ++bucket) {
@@ -2766,15 +3219,27 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
             std::min(offset + DEPTH_GUARD_BUCKET_SIZE, m_enabled_segments_count);
         const size_t count = end - offset;
         const bool use_guard = bucket > 0;
+#ifndef ENABLE_OPENGL_ES
+        const size_t profile_group = bucket / frame_profile_group_size;
+        if (m_frame_profile_uses_gpu_timers && bucket % frame_profile_group_size == 0)
+            glsafe(glBeginQuery(GL_TIME_ELAPSED, m_frame_profile_group_queries[profile_group]));
+#endif // ENABLE_OPENGL_ES
+        double depth_snapshot_ms = 0.0;
         if (use_guard) {
             const auto copy_begin = std::chrono::steady_clock::now();
             glsafe(glActiveTexture(GL_TEXTURE5));
             glsafe(glBindTexture(GL_TEXTURE_2D, m_depth_guard_snapshot_tex_id));
             glsafe(glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport[0], viewport[1], viewport[2], viewport[3]));
             if (m_frame_profiling_enabled) {
+#ifndef ENABLE_OPENGL_ES
+                if (!m_frame_profile_uses_gpu_timers)
+#endif // ENABLE_OPENGL_ES
+                {
                 glsafe(glFinish());
-                m_last_frame_profile.depth_snapshot_ms += std::chrono::duration<double, std::milli>(
+                depth_snapshot_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - copy_begin).count();
+                m_last_frame_profile.depth_snapshot_ms += depth_snapshot_ms;
+                }
             }
         }
         if (m_uni_segments_use_depth_guard_id != -1)
@@ -2784,6 +3249,10 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         const auto draw_begin = std::chrono::steady_clock::now();
         m_segment_template.render(count);
         if (m_frame_profiling_enabled) {
+#ifndef ENABLE_OPENGL_ES
+            if (!m_frame_profile_uses_gpu_timers)
+#endif // ENABLE_OPENGL_ES
+            {
             glsafe(glFinish());
             const double draw_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - draw_begin).count();
@@ -2791,6 +3260,15 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
                 m_last_frame_profile.nearest_bucket_ms += draw_ms;
             else
                 m_last_frame_profile.guarded_buckets_ms += draw_ms;
+            m_last_frame_profile.buckets.push_back({ bucket, bucket + 1, count, depth_snapshot_ms, draw_ms });
+            }
+#ifndef ENABLE_OPENGL_ES
+            if (m_frame_profile_uses_gpu_timers)
+                m_last_frame_profile.buckets[profile_group].instance_count += count;
+            if (m_frame_profile_uses_gpu_timers &&
+                (bucket + 1 == bucket_count || (bucket + 1) % frame_profile_group_size == 0))
+                glsafe(glEndQuery(GL_TIME_ELAPSED));
+#endif // ENABLE_OPENGL_ES
             ++m_last_frame_profile.bucket_count;
         }
     }
@@ -2804,6 +3282,10 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
 #ifndef ENABLE_OPENGL_ES
     glsafe(glActiveTexture(GL_TEXTURE5));
     glsafe(glBindTexture(GL_TEXTURE_2D, curr_bound_tex5));
+    glsafe(glActiveTexture(GL_TEXTURE6));
+    glsafe(glBindTexture(GL_TEXTURE_2D, curr_bound_tex6));
+    glsafe(glActiveTexture(GL_TEXTURE7));
+    glsafe(glBindTexture(GL_TEXTURE_BUFFER, curr_bound_tex7));
     for (int i = 0; i < static_cast<int>(curr_bound_texture.size()); ++i) {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, curr_bound_texture[i]));

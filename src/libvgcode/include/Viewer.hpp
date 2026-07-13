@@ -340,6 +340,9 @@ public:
     // Return the vertex at the given index
     //
     const PathVertex& get_vertex_at(size_t id) const;
+    // If this edge belongs to a render-only coalesced straight run, return
+    // its inclusive source-edge interval. Playback still uses source edges.
+    bool get_coalesced_render_run(size_t source_edge, Interval& source_edges) const;
     //
     // Return the total estimated time, in seconds, using the current time mode.
     //

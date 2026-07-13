@@ -38,7 +38,8 @@ Build only the target being changed, then run the bundled real-G-code scene:
 & .\build\tests\libvgcode\Release\extrusion_preview_render.exe --benchy-scenes .\build\tests\libvgcode\benchy-scenes
 & .\build\tests\libvgcode\Release\extrusion_preview_render.exe --retract-marker-scene .\build\tests\libvgcode\retract-marker-scene.png
 & .\build\tests\libvgcode\Release\extrusion_preview_render.exe --tight-proxy-equivalence
-ctest --test-dir build -C Release -R "extrusion_preview_(benchy_scenes|retract_marker_scene|tight_proxy_equivalence)" --output-on-failure
+& .\build\tests\libvgcode\Release\extrusion_preview_render.exe --inner-core-depth-equivalence
+ctest --test-dir build -C Release -R "extrusion_preview_(benchy_scenes|retract_marker_scene|tight_proxy_equivalence|inner_core_depth_equivalence)" --output-on-failure
 ```
 
 `--benchy-scenes` writes four production 3DBenchy views (1, 24, 96, and all
@@ -48,8 +49,28 @@ the user for visual review. `--tight-proxy-equivalence` verifies that the
 tight edge boxes preserve the parent extrusion SDF rather than drawing visible
 per-edge caps. `--retract-marker-scene` writes the layered retract-drop marker
 next to a known-width extrusion and verifies that its outward-facing geometry
-survives culling. The harness validates the preview renderer, not the
+survives culling. `--inner-core-depth-equivalence` verifies byte-for-byte that
+the global conservative diamond-depth guard does not change the detailed SDF
+image. The harness validates the preview renderer, not the
 surrounding GUI chrome, bed, or sidebar.
+
+For a reproducible performance sample, use the bundled Benchy with the app's
+tight proxies and eight-vertex parent SDF chunks:
+
+```powershell
+& .\build\tests\libvgcode\Release\extrusion_preview_render.exe --gcode-bench .\tests\libvgcode\data\3DBenchy_PETG_52m30s_orca.gcode --gcode-bench-tight-proxy --gcode-bench-max-chunk-vertices 8
+```
+
+It reports medians over 15 timed frames after three warm-up frames, including
+CPU submission, GPU wait, segment setup, nearest/guarded bucket work, depth
+snapshots, and option rendering. Keep those component timings when optimizing;
+they distinguish a real renderer improvement from moving time between passes.
+The inner-core prepass is enabled by default; append
+`--gcode-bench-no-inner-core-depth-guard` only for an A/B measurement. The
+benchmark reports its cost separately from SDF work.
+Append `--gcode-bench-frame-breakdown` to inspect one settled 1920×1080
+whole-Benchy frame bucket-by-bucket, including proxy count, depth-snapshot
+time, and draw time for every depth-ordered bucket.
 
 To build and launch the app after renderer changes:
 

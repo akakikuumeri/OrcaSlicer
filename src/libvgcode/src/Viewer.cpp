@@ -317,6 +317,11 @@ const PathVertex& Viewer::get_vertex_at(size_t id) const
     return m_impl->get_vertex_at(id);
 }
 
+bool Viewer::get_coalesced_render_run(size_t source_edge, Interval& source_edges) const
+{
+    return m_impl->get_coalesced_render_run(source_edge, source_edges);
+}
+
 float Viewer::get_estimated_time() const
 {
     return m_impl->get_estimated_time();

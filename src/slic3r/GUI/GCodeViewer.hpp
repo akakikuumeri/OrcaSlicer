@@ -246,6 +246,27 @@ mutable bool m_no_render_path { false };
     libvgcode::Viewer m_viewer;
     bool m_loaded_as_preview{ false };
 
+    // Opt-in visual aid for the desktop tight-proxy renderer. The proxy is
+    // selected from the edge under the mouse, without changing libvgcode's
+    // hot render path or inspecting its private GPU buffers.
+    struct TightProxyDebug
+    {
+        bool enabled{ false };
+        size_t edge_id{ size_t(-1) };
+        size_t edge_end_id{ size_t(-1) };
+        Vec2d last_mouse{ DBL_MAX, DBL_MAX };
+        libvgcode::Interval last_visible_range{ size_t(-1), size_t(-1) };
+        float pick_distance_px{ 0.0f };
+        float bead_width_mm{ 0.0f };
+        float bead_height_mm{ 0.0f };
+        float proxy_width_mm{ 0.0f };
+        float proxy_height_mm{ 0.0f };
+        float proxy_end_pad_mm{ 0.0f };
+        float proxy_half_length_mm{ 0.0f };
+        GLModel model;
+    };
+    TightProxyDebug m_tight_proxy_debug;
+
 public:
     GCodeViewer();
     ~GCodeViewer();
@@ -358,6 +379,7 @@ private:
     //BBS: always load shell at preview
     //void load_shells(const Print& print);
     void render_toolpaths();
+    void render_tight_proxy_debug();
     void render_shells(int canvas_width, int canvas_height);
 
     //BBS: GUI refactor: add canvas size

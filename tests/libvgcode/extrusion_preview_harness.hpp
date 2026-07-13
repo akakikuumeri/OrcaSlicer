@@ -331,13 +331,15 @@ struct RenderOptions
     int   width              = 1280;
     int   height             = 960;
     int   raymarch_steps     = 16;   // libvgcode / app default
-    int   max_chunk_vertices = 24;
+    int   max_chunk_vertices = 8;    // libvgcode / app default
     bool  tight_proxy        = true;
+    bool  inner_core_depth_guard = true;
     float lod_min_bead_px    = 0.f;  // 0 = LOD off
     float px_per_mm          = 0.f;  // 0 = unset (ortho derives it automatically)
     bool  ortho              = false;
     float ortho_half_h       = 10.f; // world mm of half the viewport height (ortho only)
     libvgcode::EExtrusionCrossSection cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
+    libvgcode::EExtrusionOverlap overlap = libvgcode::EExtrusionOverlap::LightOnTop;
     bool  debug_chunk_tint   = false;
     bool  show_retractions   = false;
     bool  show_extrusions    = true;
@@ -367,10 +369,16 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.raymarch_steps     = opts.raymarch_steps;
     er.max_chunk_vertices = opts.max_chunk_vertices;
     er.tight_proxy        = opts.tight_proxy;
+    er.inner_core_depth_guard = opts.inner_core_depth_guard;
     er.cross_section      = opts.cross_section;
+    er.overlap            = opts.overlap;
     er.lod_min_bead_px    = opts.lod_min_bead_px;
     er.debug_chunk_tint = opts.debug_chunk_tint;
     viewer.set_extrusion_render_settings(er);
+    if (viewer.get_extrusion_render_settings().inner_core_depth_guard != opts.inner_core_depth_guard)
+        throw std::runtime_error("inner-core depth guard setting was not retained by Viewer");
+    if (viewer.get_extrusion_render_settings().overlap != opts.overlap)
+        throw std::runtime_error("overlap setting was not retained by Viewer");
     // GCodeViewer currently leaves this optional screen-scale input unset.
     // Keep it opt-in here so the default scenes exercise the same renderer
     // state as the application instead of adding harness-only coverage rules.
@@ -555,10 +563,38 @@ inline ImageDifference compare_tight_proxy_to_parent_chunk()
     opts.height = 576;
     opts.max_chunk_vertices = 24;
     opts.cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
+    // Exercise the per-vertex first-seen-colour rank texture and its shader
+    // branch in both parent-SDF and tight-proxy paths.
+    opts.overlap = libvgcode::EExtrusionOverlap::NewOnTop;
     opts.tight_proxy = false;
     const std::vector<uint8_t> parent = render_preview_rgba(path, eye, center, opts);
     opts.tight_proxy = true;
     return compare_rgba(parent, render_preview_rgba(path, eye, center, opts));
+}
+
+// The cheap global diamond prepass is permitted to remove hidden work only.
+// Exercise stacked, overlapping extrusion from both an oblique and a nearly
+// top-down ray direction by comparing it to the same SDF renderer with that
+// guard disabled. This catches a diamond that accidentally reaches outside a
+// detailed bead and hides a visible rounded shoulder.
+inline libvgcode::GCodeInputData make_dense_block_path(int layers, float size, float spacing, float layer_h, int turns);
+
+inline ImageDifference compare_inner_core_depth_to_baseline()
+{
+    const libvgcode::GCodeInputData path = make_dense_block_path(18, 18.f, 0.32f, 0.2f, 24);
+    RenderOptions opts;
+    opts.width = 960;
+    opts.height = 720;
+    opts.max_chunk_vertices = 8;
+    opts.tight_proxy = true;
+    opts.cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
+    const libvgcode::Vec3 center = { 0.f, 0.f, 1.8f };
+    const libvgcode::Vec3 eye = { 13.f, -16.f, 18.f };
+
+    opts.inner_core_depth_guard = false;
+    const std::vector<uint8_t> baseline = render_preview_rgba(path, eye, center, opts);
+    opts.inner_core_depth_guard = true;
+    return compare_rgba(baseline, render_preview_rgba(path, eye, center, opts));
 }
 
 // Mean luminance of pixels brighter than the clear color — coverage-sensitive,
@@ -1376,8 +1412,10 @@ struct FrameBenchmarkBreakdown {
     double nearest_bucket_ms{ 0.0 };
     double guarded_buckets_ms{ 0.0 };
     double depth_snapshot_ms{ 0.0 };
+    double inner_core_depth_ms{ 0.0 };
     double options_ms{ 0.0 };
     size_t bucket_count{ 0 };
+    std::vector<libvgcode::FrameRenderBucketProfile> buckets;
 };
 
 inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
@@ -1387,7 +1425,9 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
                                  const std::filesystem::path& out_png = {},
                                  FrameBenchmarkBreakdown* breakdown = nullptr,
                                  size_t visible_layer_count = 0,
-                                 int fragment_profile_mode = 0)
+                                 int fragment_profile_mode = 0,
+                                 FrameBenchmarkBreakdown* sampled_frame = nullptr,
+                                 bool collect_frame_profile = false)
 {
     const int width  = opts.width;
     const int height = opts.height;
@@ -1398,16 +1438,22 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
     libvgcode::Viewer viewer;
     const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     viewer.init(version ? version : "3.2");
-    viewer.set_frame_profiling_enabled(true);
+    viewer.set_frame_profiling_enabled(collect_frame_profile);
     viewer.set_fragment_profile_mode(fragment_profile_mode);
 
     libvgcode::ExtrusionRenderSettings er;
     er.raymarch_steps     = opts.raymarch_steps;
     er.max_chunk_vertices = opts.max_chunk_vertices;
     er.tight_proxy        = opts.tight_proxy;
+    er.inner_core_depth_guard = opts.inner_core_depth_guard;
     er.cross_section      = opts.cross_section;
+    er.overlap            = opts.overlap;
     er.lod_min_bead_px    = opts.lod_min_bead_px;
     viewer.set_extrusion_render_settings(er);
+    if (viewer.get_extrusion_render_settings().inner_core_depth_guard != opts.inner_core_depth_guard)
+        throw std::runtime_error("inner-core depth guard setting was not retained by Viewer");
+    if (viewer.get_extrusion_render_settings().overlap != opts.overlap)
+        throw std::runtime_error("overlap setting was not retained by Viewer");
     viewer.set_screen_px_per_mm(opts.px_per_mm);
 
     libvgcode::GCodeInputData data = path_data;
@@ -1454,6 +1500,7 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
     std::vector<double> nearest_bucket_ms;
     std::vector<double> guarded_buckets_ms;
     std::vector<double> depth_snapshot_ms;
+    std::vector<double> inner_core_depth_ms;
     std::vector<double> options_ms;
     wall_ms.reserve(timed);
     clear_submit_ms.reserve(timed);
@@ -1463,6 +1510,7 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
     nearest_bucket_ms.reserve(timed);
     guarded_buckets_ms.reserve(timed);
     depth_snapshot_ms.reserve(timed);
+    inner_core_depth_ms.reserve(timed);
     options_ms.reserve(timed);
     size_t bucket_count = 0;
 
@@ -1492,7 +1540,24 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
             nearest_bucket_ms.push_back(profile.nearest_bucket_ms);
             guarded_buckets_ms.push_back(profile.guarded_buckets_ms);
             depth_snapshot_ms.push_back(profile.depth_snapshot_ms);
+            inner_core_depth_ms.push_back(profile.inner_core_depth_ms);
             options_ms.push_back(profile.options_ms);
+            // Capture a settled individual frame from the middle of the
+            // sample window; the separate `breakdown` output remains a median.
+            if (sampled_frame != nullptr && f == warmup + timed / 2) {
+                sampled_frame->wall_ms = wall;
+                sampled_frame->clear_submit_ms = std::chrono::duration<double, std::milli>(clear_end - frame_begin).count();
+                sampled_frame->cpu_submit_ms = submit;
+                sampled_frame->gpu_wait_ms = std::chrono::duration<double, std::milli>(frame_end - submit_end).count();
+                sampled_frame->segment_setup_ms = profile.segment_setup_ms;
+                sampled_frame->nearest_bucket_ms = profile.nearest_bucket_ms;
+                sampled_frame->guarded_buckets_ms = profile.guarded_buckets_ms;
+                sampled_frame->depth_snapshot_ms = profile.depth_snapshot_ms;
+                sampled_frame->inner_core_depth_ms = profile.inner_core_depth_ms;
+                sampled_frame->options_ms = profile.options_ms;
+                sampled_frame->bucket_count = profile.bucket_count;
+                sampled_frame->buckets = profile.buckets;
+            }
         }
     }
 
@@ -1510,6 +1575,7 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
         breakdown->nearest_bucket_ms = median(nearest_bucket_ms);
         breakdown->guarded_buckets_ms = median(guarded_buckets_ms);
         breakdown->depth_snapshot_ms = median(depth_snapshot_ms);
+        breakdown->inner_core_depth_ms = median(inner_core_depth_ms);
         breakdown->options_ms = median(options_ms);
         breakdown->bucket_count = bucket_count;
     }
@@ -1528,6 +1594,45 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
     return median_wall;
 }
 
+struct CollinearRenderCoalescingResult
+{
+    ImageDifference image_difference;
+    size_t tight_proxy_instances{ 0 };
+};
+
+// A run split into many G1 moves must draw exactly like its single-edge
+// equivalent, while the desktop tight-proxy path gets one render edge rather
+// than one proxy per source G1. This deliberately uses max_chunk_vertices=1:
+// the render-only coalesced edge is still a legal one-edge chunk.
+inline CollinearRenderCoalescingResult verify_collinear_render_coalescing()
+{
+    const libvgcode::GCodeInputData split = make_long_straight_path(30, 30.f);
+    libvgcode::GCodeInputData single;
+    single.vertices = {
+        extrude_vertex({ -15.f, 0.f, 0.f }),
+        extrude_vertex({  15.f, 0.f, 0.f }),
+    };
+
+    const libvgcode::Vec3 center = { 0.f, 0.f, -0.1f };
+    const libvgcode::Vec3 eye = { 10.f, -14.f, 8.f };
+    RenderOptions opts;
+    opts.width = 768;
+    opts.height = 576;
+    opts.max_chunk_vertices = 1;
+    opts.tight_proxy = true;
+    opts.cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
+
+    CollinearRenderCoalescingResult result;
+    result.image_difference = compare_rgba(render_preview_rgba(single, eye, center, opts),
+                                           render_preview_rgba(split, eye, center, opts));
+
+    FrameBenchmarkBreakdown sampled_frame;
+    benchmark_scene_ms(split, eye, center, opts, {}, nullptr, 0, 0, &sampled_frame, true);
+    for (const libvgcode::FrameRenderBucketProfile& bucket : sampled_frame.buckets)
+        result.tight_proxy_instances += bucket.instance_count;
+    return result;
+}
+
 // Straight-down close zoom, real desktop resolution, many-layer part —
 // matches the "any area where lines cover most of the screen" repro rather
 // than --bench's smaller/simpler scene. Frame time scales ~linearly with
@@ -1539,7 +1644,8 @@ inline double benchmark_scene_ms(const libvgcode::GCodeInputData& path_data,
 // spacing barely matters (2.25x more lines/layer -> ~15% more time) and
 // raymarch_steps barely matters (5x steps -> ~5% more time) — the prepass
 // that runs once per fragment regardless of hit/miss/step-count dominates.
-inline void run_profile_extreme(int layers = 150, float spacing = 0.45f, int raymarch_steps = 16)
+inline void run_profile_extreme(int layers = 150, float spacing = 0.45f, int raymarch_steps = 16,
+                                bool inner_core_depth_guard = true)
 {
     const libvgcode::GCodeInputData path = make_dense_block_path(layers, 40.f, spacing, 0.2f, 24);
     const float top_z = 0.2f * static_cast<float>(layers);
@@ -1548,6 +1654,7 @@ inline void run_profile_extreme(int layers = 150, float spacing = 0.45f, int ray
     opts.width          = 1920;
     opts.height         = 1080;
     opts.raymarch_steps = raymarch_steps;
+    opts.inner_core_depth_guard = inner_core_depth_guard;
     opts.ortho          = true;
     opts.cross_section  = libvgcode::EExtrusionCrossSection::Squeeze;
     opts.ortho_half_h   = 1.5f; // ~3mm across the frame height
@@ -1557,8 +1664,9 @@ inline void run_profile_extreme(int layers = 150, float spacing = 0.45f, int ray
     const libvgcode::Vec3 center = { 0.f, 0.f, top_z };
     const libvgcode::Vec3 eye    = { 0.f, 0.001f, top_z + 30.f };
     const double ms = benchmark_scene_ms(path, eye, center, opts, "extrusion_preview_profile_extreme.png");
-    std::printf("PROFILE extreme close+top-down 1920x1080 layers=%d spacing=%.2f steps=%d: %.2f ms/frame (%.2f fps)\n",
-                layers, spacing, raymarch_steps, ms, ms > 0.0 ? 1000.0 / ms : 0.0);
+    std::printf("PROFILE extreme close+top-down 1920x1080 layers=%d spacing=%.2f steps=%d inner-core=%s: %.2f ms/frame (%.2f fps)\n",
+                layers, spacing, raymarch_steps, inner_core_depth_guard ? "on" : "off",
+                ms, ms > 0.0 ? 1000.0 / ms : 0.0);
 }
 
 // Benchmark a real g-code file: whole-part view plus a close zoom onto the
@@ -1567,7 +1675,8 @@ inline void run_profile_extreme(int layers = 150, float spacing = 0.45f, int ray
 // sliced geometry instead of a synthetic block.
 inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float close_half_h = 3.f,
                                 float offset_x = 0.f, float offset_y = 0.f, bool layer_scaling = false,
-                                int fragment_profile_mode = 0, int max_chunk_vertices = 24, bool tight_proxy = false)
+                                int fragment_profile_mode = 0, int max_chunk_vertices = 8, bool tight_proxy = false,
+                                bool inner_core_depth_guard = true)
 {
     const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
     const GCodeSceneBounds scene = get_gcode_scene_bounds(path);
@@ -1580,6 +1689,7 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
     opts.raymarch_steps = 16;
     opts.max_chunk_vertices = max_chunk_vertices;
     opts.tight_proxy = tight_proxy;
+    opts.inner_core_depth_guard = inner_core_depth_guard;
     opts.cross_section  = libvgcode::EExtrusionCrossSection::Squeeze;
 
     // Official real-G-code benchmark view: a 2x zoomed oblique whole-part
@@ -1599,15 +1709,10 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
     {
         opts.ortho = false;
         opts.px_per_mm = static_cast<float>(opts.height) / scene.diagonal;
-        FrameBenchmarkBreakdown timing;
-        const double ms = benchmark_scene_ms(path, whole_eye, scene.center, opts, "extrusion_preview_gcode_bench_whole.png", &timing,
-                                             0, fragment_profile_mode);
-        std::printf("gcode bench: whole part %.2f ms/frame (%.1f fps); clear submit %.2f ms, render submit %.2f ms, GPU wait %.2f ms\n",
-                    ms, ms > 0.0 ? 1000.0 / ms : 0.0,
-                    timing.clear_submit_ms, timing.cpu_submit_ms, timing.gpu_wait_ms);
-        std::printf("gcode bench GPU breakdown: %zu buckets, setup %.2f ms, nearest bucket %.2f ms, guarded buckets %.2f ms, depth snapshots %.2f ms, options %.2f ms\n",
-                    timing.bucket_count, timing.segment_setup_ms, timing.nearest_bucket_ms, timing.guarded_buckets_ms,
-                    timing.depth_snapshot_ms, timing.options_ms);
+        const double ms = benchmark_scene_ms(path, whole_eye, scene.center, opts, "extrusion_preview_gcode_bench_whole.png",
+                                             nullptr, 0, fragment_profile_mode);
+        std::printf("gcode bench: whole part %.2f ms/frame (%.1f fps)\n",
+                    ms, ms > 0.0 ? 1000.0 / ms : 0.0);
     }
 
     // Close zoom on the bbox center, straight down from above — worst case
@@ -1645,6 +1750,61 @@ inline void run_gcode_benchmark(const std::filesystem::path& gcode_path, float c
                         (layers * 100 + total_layers / 2) / total_layers, whole_ms, close_ms);
         }
     }
+}
+
+// Detailed one-frame report for the production whole-Benchy camera. The
+// aggregate profiler numbers above are useful for trends; this exposes compact
+// contiguous depth-bucket groups without making the profiler itself dominate
+// the frame.
+inline void run_gcode_frame_breakdown(const std::filesystem::path& gcode_path, int max_chunk_vertices = 8,
+                                      bool tight_proxy = true, bool inner_core_depth_guard = true)
+{
+    const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
+    const GCodeSceneBounds scene = get_gcode_scene_bounds(path);
+
+    RenderOptions opts;
+    opts.width = 1920;
+    opts.height = 1080;
+    opts.raymarch_steps = 16;
+    opts.max_chunk_vertices = max_chunk_vertices;
+    opts.tight_proxy = tight_proxy;
+    opts.inner_core_depth_guard = inner_core_depth_guard;
+    opts.cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
+    opts.ortho = false;
+    opts.px_per_mm = static_cast<float>(opts.height) / scene.diagonal;
+
+    constexpr float deg_to_rad = libvgcode::PI / 180.0f;
+    constexpr float yaw = 65.0f * deg_to_rad;
+    constexpr float elevation = 65.0f * deg_to_rad;
+    constexpr float camera_distance = 1.5f;
+    const float horizontal = camera_distance * scene.diagonal * std::cos(elevation);
+    const libvgcode::Vec3 eye = {
+        scene.center[0] + horizontal * std::cos(yaw),
+        scene.center[1] - horizontal * std::sin(yaw),
+        scene.center[2] + camera_distance * scene.diagonal * std::sin(elevation),
+    };
+
+    FrameBenchmarkBreakdown frame;
+    benchmark_scene_ms(path, eye, scene.center, opts, {}, nullptr, 0, 0, &frame, true);
+
+    const double limit = 0.20 * frame.wall_ms;
+    double accounted = frame.clear_submit_ms + frame.segment_setup_ms + frame.inner_core_depth_ms + frame.options_ms;
+    double largest = std::max({ frame.clear_submit_ms, frame.segment_setup_ms, frame.inner_core_depth_ms, frame.options_ms });
+    std::printf("gcode frame breakdown: %.2f ms; 20%% limit %.2f ms; %zu depth buckets in %zu timed groups\n",
+                frame.wall_ms, limit, frame.bucket_count, frame.buckets.size());
+    std::printf("  clear %.3f ms, segment setup submit %.3f ms, inner core %.3f ms, options %.3f ms\n",
+                frame.clear_submit_ms, frame.segment_setup_ms, frame.inner_core_depth_ms, frame.options_ms);
+    for (const libvgcode::FrameRenderBucketProfile& bucket : frame.buckets) {
+        accounted += bucket.render_ms;
+        largest = std::max(largest, bucket.render_ms);
+        std::printf("  buckets %02zu-%02zu: %6zu instances, snapshots + SDF %.3f ms (%.1f%%)\n",
+                    bucket.first_bucket, bucket.last_bucket - 1, bucket.instance_count, bucket.render_ms,
+                    frame.wall_ms > 0.0 ? 100.0 * bucket.render_ms / frame.wall_ms : 0.0);
+    }
+    const double unaccounted = std::max(0.0, frame.wall_ms - accounted);
+    largest = std::max(largest, unaccounted);
+    std::printf("  remaining frame overhead %.3f ms; largest individual unit %.3f ms (%.1f%%)\n",
+                unaccounted, largest, frame.wall_ms > 0.0 ? 100.0 * largest / frame.wall_ms : 0.0);
 }
 
 // Production acceptance set for the bundled 3DBenchy. The scenes intentionally

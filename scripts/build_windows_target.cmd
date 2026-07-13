@@ -31,6 +31,11 @@ if /I "%~1"=="renderer" (
     exit /b
 )
 if /I "%~1"=="app" (
+    rem GUI sources are packaged in a static library. Project references stay
+    rem disabled below to avoid broad rebuilds, so build this direct dependency
+    rem explicitly before relinking the matched DLL and launcher.
+    call :build "build\src\slic3r\libslic3r_gui.vcxproj"
+    if errorlevel 1 exit /b 1
     call :build "build\src\OrcaSlicer.vcxproj"
     if errorlevel 1 exit /b 1
     call :build "build\src\OrcaSlicer_app_gui.vcxproj"

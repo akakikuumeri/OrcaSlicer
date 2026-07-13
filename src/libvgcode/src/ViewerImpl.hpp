@@ -143,6 +143,10 @@ public:
     const PathVertex& get_vertex_at(size_t id) const {
         return (id < m_vertices.size()) ? m_vertices[id] : PathVertex::DUMMY_PATH_VERTEX;
     }
+    // Returns the full source-edge interval folded into the render-only
+    // straight span containing source_edge. The G-code timeline itself is not
+    // folded; this is for render diagnostics such as the tight-proxy overlay.
+    bool get_coalesced_render_run(size_t source_edge, Interval& source_edges) const;
     float get_estimated_time() const { return m_total_time[static_cast<size_t>(m_settings.time_mode)]; }
     float get_estimated_time_at(size_t id) const;
     Color get_vertex_color(const PathVertex& vertex) const;
@@ -286,9 +290,30 @@ private:
     //
     std::vector<PathVertex> m_vertices;
 
-    // cpu cache of path geometry (for polyline chunk building)
+    // CPU cache of render geometry. The first m_vertices.size() entries map
+    // one-to-one to G-code vertices; load() appends a few render-only endpoints
+    // for strictly collinear extrusion runs.
     std::vector<std::array<float, 4>> m_positions_cpu;
     std::vector<std::array<float, 4>> m_hwa_cpu;
+
+    // Source vertex for each GPU/render vertex. This keeps colours, the layer
+    // dimming pass, and the public playback timeline in the original G-code
+    // domain even when a whole straight run is rendered as one edge.
+    std::vector<uint32_t> m_render_vertex_sources;
+
+    struct CollinearRenderRun
+    {
+        uint32_t first_source_edge{ 0 };
+        uint32_t last_source_edge{ 0 };
+        uint32_t source_edge_count{ 0 };
+        uint32_t render_start{ 0 }; // First core vertex in m_positions_cpu.
+        uint32_t extension_bits{ 0 };
+    };
+
+    // Render-only coalesced straight extrusion spans. The lookup stores the
+    // run index plus one (zero means the source edge begins no coalesced run).
+    std::vector<CollinearRenderRun> m_collinear_render_runs;
+    std::vector<uint32_t> m_collinear_run_at_source_edge;
 
     // Adjacent-vertex distance, precomputed once at load() so that rebuilding
     // the enabled-chunk list on a layer-slider move (update_enabled_entities)
@@ -298,6 +323,9 @@ private:
 
     // Cache for the colors to reduce the need to recalculate colors of all the vertices.
     std::vector<float> m_vertices_colors;
+    // Per-display-colour rank from its first occurrence in the input G-code.
+    // Values are normalized into the 0..1 micrometre overlap tie-break range.
+    std::vector<float> m_vertices_color_orders;
 
     //
     // Variables used for toolpaths visibiliity
@@ -330,6 +358,7 @@ private:
     // OpenGL shaders ids
     //
     unsigned int m_segments_shader_id{ 0 };
+    unsigned int m_inner_core_depth_shader_id{ 0 };
     unsigned int m_options_shader_id{ 0 };
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     unsigned int m_cog_marker_shader_id{ 0 };
@@ -344,10 +373,12 @@ private:
     int m_uni_segments_positions_tex_id{ -1 };
     int m_uni_segments_height_width_angle_tex_id{ -1 };
     int m_uni_segments_colors_tex_id{ -1 };
+    int m_uni_segments_color_order_tex_id{ -1 };
     int m_uni_segments_segment_index_tex_id{ -1 };
     int m_uni_segments_chunk_desc_tex_id{ -1 };
     int m_uni_segments_cap_radius_scale_id{ -1 };
     int m_uni_segments_cross_section_id{ -1 };
+    int m_uni_segments_overlap_id{ -1 };
     int m_uni_segments_rect_chamfer_id{ -1 };
     int m_uni_segments_ambient_id{ -1 };
     int m_uni_segments_diffuse_id{ -1 };
@@ -364,11 +395,20 @@ private:
     int m_uni_segments_instance_offset_id{ -1 };
     int m_uni_segments_prev_depth_tex_id{ -1 };
     int m_uni_segments_use_depth_guard_id{ -1 };
+    int m_uni_segments_inner_core_depth_tex_id{ -1 };
+    int m_uni_segments_use_inner_core_depth_guard_id{ -1 };
     int m_uni_segments_viewport_origin_id{ -1 };
     int m_uni_segments_fs_camera_position_id{ -1 };
     int m_uni_segments_ray_steps_id{ -1 };
     int m_uni_segments_fs_view_matrix_id{ -1 };
     int m_uni_segments_fs_projection_matrix_id{ -1 };
+    // Uniforms for the conservative inner-diamond depth prepass.
+    int m_uni_inner_core_depth_view_matrix_id{ -1 };
+    int m_uni_inner_core_depth_projection_matrix_id{ -1 };
+    int m_uni_inner_core_depth_positions_tex_id{ -1 };
+    int m_uni_inner_core_depth_height_width_angle_tex_id{ -1 };
+    int m_uni_inner_core_depth_segment_index_tex_id{ -1 };
+    int m_uni_inner_core_depth_instance_offset_id{ -1 };
     //
     // Caches for OpenGL uniforms id for options shader 
     //
@@ -488,6 +528,10 @@ private:
     //
     unsigned int m_colors_buf_id{ 0 };
     unsigned int m_colors_tex_id{ 0 };
+    // First-seen G-code colour order, normalized to the 0..1 micrometre
+    // overlap tie-break range. Kept separate from packed display colours.
+    unsigned int m_color_order_buf_id{ 0 };
+    unsigned int m_color_order_tex_id{ 0 };
     //
     // OpenGL buffers to store enabled segments
     //
@@ -522,6 +566,11 @@ private:
     unsigned int m_depth_guard_snapshot_tex_id{ 0 };
     int m_depth_guard_snapshot_w{ 0 };
     int m_depth_guard_snapshot_h{ 0 };
+    // Snapshot of the global inner diamond tubes. It stays fixed while the
+    // detailed passes replace the main depth buffer with real SDF surfaces.
+    unsigned int m_inner_core_depth_snapshot_tex_id{ 0 };
+    int m_inner_core_depth_snapshot_w{ 0 };
+    int m_inner_core_depth_snapshot_h{ 0 };
     //
     // OpenGL buffers to store enabled options
     //
@@ -534,6 +583,7 @@ private:
     size_t m_positions_tex_size{ 0 };
     size_t m_height_width_angle_tex_size{ 0 };
     size_t m_colors_tex_size{ 0 };
+    size_t m_color_order_tex_size{ 0 };
     size_t m_enabled_segments_tex_size{ 0 };
     size_t m_enabled_options_tex_size{ 0 };
     size_t m_chunk_desc_tex_size{ 0 };
@@ -544,12 +594,23 @@ private:
     bool m_frame_profiling_enabled{ false };
     int m_fragment_profile_mode{ 0 };
     FrameRenderProfile m_last_frame_profile;
+#ifndef ENABLE_OPENGL_ES
+    // GPU timer queries are created only for the explicit offline profiler.
+    // Keeping them out of the regular render path lets the detailed report
+    // time every bucket without serializing the GPU between draws.
+    bool m_frame_profile_uses_gpu_timers{ false };
+    unsigned int m_frame_profile_inner_core_query{ 0 };
+    unsigned int m_frame_profile_options_query{ 0 };
+    std::vector<unsigned int> m_frame_profile_group_queries;
+    std::vector<unsigned int> m_frame_profile_queries;
+#endif // ENABLE_OPENGL_ES
 
     void update_view_full_range();
     void update_color_ranges();
     void update_heights_widths();
     void render_segments(const Mat4x4& view_matrix, const Mat4x4& projection_matrix, const Vec3& camera_position);
     void render_options(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
+    void resolve_frame_profile_queries();
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     void render_cog_marker(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
     void render_tool_marker(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);

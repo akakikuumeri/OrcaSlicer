@@ -2309,6 +2309,8 @@ void GCodeViewer::render_toolpaths()
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     m_viewer.render(converted_view_matrix, converted_projetion_matrix);
 
+    render_tight_proxy_debug();
+
 #if ENABLE_NEW_GCODE_VIEWER_DEBUG
     if (is_legend_shown()) {
         ImGuiWrapper& imgui = *wxGetApp().imgui();
@@ -2471,6 +2473,174 @@ void GCodeViewer::render_toolpaths()
         imgui.end();
     }
 #endif // ENABLE_NEW_GCODE_VIEWER_DEBUG
+}
+
+void GCodeViewer::render_tight_proxy_debug()
+{
+    TightProxyDebug& debug = m_tight_proxy_debug;
+    const libvgcode::ExtrusionRenderSettings& settings = m_viewer.get_extrusion_render_settings();
+    if (!debug.enabled || !settings.tight_proxy)
+        return;
+
+    GLCanvas3D* canvas = wxGetApp().plater()->get_current_canvas3D();
+    if (canvas == nullptr)
+        return;
+
+    const Size canvas_size = canvas->get_canvas_size();
+    const Vec2d mouse = canvas->get_local_mouse_position();
+    const libvgcode::Interval visible_range = m_viewer.get_view_visible_range();
+    if (canvas_size.get_width() <= 0 || canvas_size.get_height() <= 0 || mouse.x() < 0.0 || mouse.y() < 0.0)
+        return;
+
+    const bool mouse_changed = (mouse - debug.last_mouse).squaredNorm() > 0.01;
+    const bool range_changed = visible_range != debug.last_visible_range;
+    if (mouse_changed || range_changed) {
+        debug.last_mouse = mouse;
+        debug.last_visible_range = visible_range;
+
+        const size_t vertices_count = m_viewer.get_vertices_count();
+        const size_t first = std::min(visible_range[0], vertices_count);
+        const size_t last = std::min(visible_range[1], vertices_count == 0 ? 0 : vertices_count - 1);
+        size_t picked_edge = size_t(-1);
+        double best_distance2 = 10.0 * 10.0;
+
+        const Camera& camera = wxGetApp().plater()->get_camera();
+        const Matrix4d projection_view = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+        const auto project = [&projection_view, &canvas_size](const libvgcode::Vec3& position, Vec2d& screen) {
+            const Vec4d clip = projection_view * Vec4d(position[0], position[1], position[2], 1.0);
+            if (clip.w() <= 1e-6)
+                return false;
+            const Vec3d ndc = clip.head<3>() / clip.w();
+            screen = Vec2d(0.5 * (ndc.x() + 1.0) * canvas_size.get_width(),
+                           0.5 * (1.0 - ndc.y()) * canvas_size.get_height());
+            return ndc.z() >= -1.25 && ndc.z() <= 1.25;
+        };
+
+        for (size_t edge = first; edge < last; ++edge) {
+            const libvgcode::PathVertex& a = m_viewer.get_vertex_at(edge);
+            if (!a.is_extrusion())
+                continue;
+
+            const libvgcode::PathVertex& b = m_viewer.get_vertex_at(edge + 1);
+            Vec2d a_screen;
+            Vec2d b_screen;
+            if (!project(a.position, a_screen) || !project(b.position, b_screen))
+                continue;
+
+            const Vec2d segment = b_screen - a_screen;
+            const double length2 = segment.squaredNorm();
+            if (length2 <= 1e-8)
+                continue;
+            const double t = std::clamp((mouse - a_screen).dot(segment) / length2, 0.0, 1.0);
+            const double distance2 = (mouse - (a_screen + t * segment)).squaredNorm();
+            if (distance2 < best_distance2) {
+                best_distance2 = distance2;
+                picked_edge = edge;
+            }
+        }
+
+        size_t proxy_first_edge = picked_edge;
+        size_t proxy_last_edge = picked_edge;
+        libvgcode::Interval coalesced_edges;
+        if (picked_edge != size_t(-1) && m_viewer.get_coalesced_render_run(picked_edge, coalesced_edges) &&
+            coalesced_edges[0] >= first && coalesced_edges[1] < last) {
+            proxy_first_edge = coalesced_edges[0];
+            proxy_last_edge = coalesced_edges[1];
+        }
+
+        if (proxy_first_edge != debug.edge_id || proxy_last_edge != debug.edge_end_id) {
+            debug.edge_id = proxy_first_edge;
+            debug.edge_end_id = proxy_last_edge;
+            debug.model.reset();
+        }
+
+        if (picked_edge != size_t(-1)) {
+            const libvgcode::PathVertex& a = m_viewer.get_vertex_at(proxy_first_edge);
+            const libvgcode::PathVertex& b = m_viewer.get_vertex_at(proxy_last_edge + 1);
+            // libvgcode stores G-code Z at the top of an extrusion and shifts
+            // it down by half its height before the SDF shader sees it. Draw
+            // the inspector in that same render space.
+            Vec3f start = libvgcode::convert(a.position);
+            Vec3f end = libvgcode::convert(b.position);
+            start.z() -= 0.5f * a.height;
+            end.z() -= 0.5f * b.height;
+            const Vec3f direction = end - start;
+            const float length = direction.norm();
+            if (length > 1e-6f) {
+                const Vec3f axis = direction / length;
+                const Vec3f side_ref = std::abs(axis.z()) < 0.99f ? Vec3f::UnitZ() : Vec3f::UnitY();
+                const Vec3f side = side_ref.cross(axis).normalized();
+                const Vec3f up = axis.cross(side);
+                // Match the normal-edge tight proxy in Segments_Vertex_Shader:
+                // every G-code edge gets its own low, anisotropic box and its
+                // ends overlap just enough to cover the parent SDF union.
+                const float half_width = std::max(0.5f * std::max(a.width, b.width), 1e-4f);
+                const float half_height = std::max(0.5f * std::max(a.height, b.height), 1e-4f);
+                constexpr float proxy_pad = 0.02f;
+                const float proxy_side_half = half_width + proxy_pad;
+                const float proxy_up_half = half_height + proxy_pad;
+                const float end_pad = std::max(half_width, half_height) + proxy_pad;
+                const float half_length = 0.5f * length + end_pad;
+                const Vec3f center = 0.5f * (start + end);
+
+                std::array<Vec3f, 8> corners;
+                for (int x = 0; x < 2; ++x) {
+                    for (int y = 0; y < 2; ++y) {
+                        for (int z = 0; z < 2; ++z) {
+                            const size_t id = static_cast<size_t>((x << 2) | (y << 1) | z);
+                            corners[id] = center + axis * (x == 0 ? -half_length : half_length) +
+                                          side * (y == 0 ? -proxy_side_half : proxy_side_half) +
+                                          up * (z == 0 ? -proxy_up_half : proxy_up_half);
+                        }
+                    }
+                }
+
+                GLModel::Geometry geometry;
+                geometry.format = { GLModel::Geometry::EPrimitiveType::Lines, GLModel::Geometry::EVertexLayout::P3 };
+                geometry.reserve_vertices(corners.size());
+                geometry.reserve_indices(24);
+                for (const Vec3f& corner : corners)
+                    geometry.add_vertex(corner);
+                constexpr std::array<std::array<unsigned int, 2>, 12> edges = {{
+                    {{0, 1}}, {{0, 2}}, {{0, 4}}, {{1, 3}}, {{1, 5}}, {{2, 3}},
+                    {{2, 6}}, {{3, 7}}, {{4, 5}}, {{4, 6}}, {{5, 7}}, {{6, 7}}
+                }};
+                for (const std::array<unsigned int, 2>& edge : edges)
+                    geometry.add_line(edge[0], edge[1]);
+                geometry.color = { 0.1f, 0.95f, 1.0f, 1.0f };
+                debug.model.init_from(std::move(geometry));
+                debug.pick_distance_px = static_cast<float>(std::sqrt(best_distance2));
+                debug.bead_width_mm = 2.0f * half_width;
+                debug.bead_height_mm = 2.0f * half_height;
+                debug.proxy_width_mm = 2.0f * proxy_side_half;
+                debug.proxy_height_mm = 2.0f * proxy_up_half;
+                debug.proxy_end_pad_mm = end_pad;
+                debug.proxy_half_length_mm = half_length;
+            }
+        }
+    }
+
+    if (!debug.model.is_initialized())
+        return;
+
+    GLShaderProgram* shader = wxGetApp().get_shader("flat");
+    if (shader == nullptr)
+        return;
+
+    const Camera& camera = wxGetApp().plater()->get_camera();
+    const GLboolean depth_test_enabled = ::glIsEnabled(GL_DEPTH_TEST);
+    GLboolean depth_write_enabled = GL_TRUE;
+    glsafe(::glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_write_enabled));
+    glsafe(::glDisable(GL_DEPTH_TEST));
+    glsafe(::glDepthMask(GL_FALSE));
+    shader->start_using();
+    shader->set_uniform("view_model_matrix", camera.get_view_matrix());
+    shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+    debug.model.render(shader);
+    shader->stop_using();
+    glsafe(::glDepthMask(depth_write_enabled));
+    if (depth_test_enabled)
+        glsafe(::glEnable(GL_DEPTH_TEST));
 }
 
 void GCodeViewer::render_shells(int canvas_width, int canvas_height)
@@ -3550,6 +3720,12 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             changed = true;
         er.cross_section = static_cast<libvgcode::EExtrusionCrossSection>(std::clamp(cross_section_idx, 0, 2));
 
+        const char* overlap_items[] = { "Dither", "Light on top", "New on top" };
+        int overlap_idx = static_cast<int>(er.overlap);
+        if (ImGui::Combo("Overlaps", &overlap_idx, overlap_items, IM_ARRAYSIZE(overlap_items)))
+            changed = true;
+        er.overlap = static_cast<libvgcode::EExtrusionOverlap>(std::clamp(overlap_idx, 0, 2));
+
         if (er.cross_section == libvgcode::EExtrusionCrossSection::Rectangle) {
             float rect_chamfer = er.rect_chamfer;
             if (imgui.slider_float(into_u8(_u8L("Chamfer size")).c_str(), &rect_chamfer, 0.0f, 1.0f, "%.2f"))
@@ -3563,6 +3739,21 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             retract_changed = true;
         }
         rm.size_factor = marker_size;
+
+        imgui.disabled_begin(!er.tight_proxy);
+        ImGui::Checkbox("Highlight tight proxy under mouse", &m_tight_proxy_debug.enabled);
+        imgui.disabled_end();
+        if (!er.tight_proxy)
+            ImGuiWrapper::text("Enable Tight proxy to inspect its edge boxes.");
+        if (m_tight_proxy_debug.enabled && m_tight_proxy_debug.edge_id != size_t(-1)) {
+            char proxy_details[200];
+            sprintf(proxy_details, "edge %zu-%zu | pick %.1f px | bead %.3f x %.3f mm | proxy %.3f x %.3f mm | ends +%.3f mm",
+                m_tight_proxy_debug.edge_id, m_tight_proxy_debug.edge_end_id, m_tight_proxy_debug.pick_distance_px,
+                m_tight_proxy_debug.bead_width_mm, m_tight_proxy_debug.bead_height_mm,
+                m_tight_proxy_debug.proxy_width_mm, m_tight_proxy_debug.proxy_height_mm,
+                m_tight_proxy_debug.proxy_end_pad_mm);
+            ImGuiWrapper::text(proxy_details);
+        }
 
         bool ssao_enabled = er.ssao_enabled;
         if (imgui.checkbox(_u8L("SSAO (ambient occlusion)"), ssao_enabled))

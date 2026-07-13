@@ -72,20 +72,33 @@ enum class EExtrusionCrossSection : uint8_t
     Rectangle = 2,
 };
 
+// How overlapping extrusion colours resolve their otherwise equal depth.
+enum class EExtrusionOverlap : uint8_t
+{
+    Dither = 0,
+    LightOnTop = 1,
+    NewOnTop = 2,
+};
+
 //
 // Toolpath extrusion rendering appearance (preview).
-// Polyline chunks raymarched as unified SDF unions (up to 24 verts/chunk).
+// Polyline chunks raymarched as unified SDF unions (default 8 vertices,
+// shader cap 24 vertices per chunk).
 //
 struct ExtrusionRenderSettings
 {
     // Maps to SDF raymarch step budget (higher = smoother silhouette, more GPU).
     int   raymarch_steps{ 16 };
     // Max vertices per polyline chunk (1 or 2 = one edge, since a chunk always
-    // holds at least one edge; 24 = shader hard cap).
+    // holds at least one edge; 24 = shader hard cap). Eight keeps the parent
+    // SDF small enough for the common dense-preview case without increasing
+    // visible seam risk; adjacent chunks retain overlapping edge context.
     // Changing this rebuilds the GPU chunk list (cheap CPU pass, not every frame).
-    int   max_chunk_vertices{ 24 };
+    int   max_chunk_vertices{ 8 };
     float cap_radius_scale{ 1.0f }; // AABB raymarch padding only; does not change bead width.
     EExtrusionCrossSection cross_section{ EExtrusionCrossSection::Squeeze };
+    // Tie-break coincident differently-coloured beads without separating equal-colour chunks.
+    EExtrusionOverlap overlap{ EExtrusionOverlap::LightOnTop };
     // Rectangle only: 0 = sharp rim, 1 = max 45° rim chamfer (fraction of min half-extent).
     float rect_chamfer{ 0.35f };
     // Phong terms (tuned for matte filament look)
@@ -111,6 +124,22 @@ struct ExtrusionRenderSettings
     // Desktop-only tight edge proxies. They rasterize a small oriented box per
     // edge but evaluate their parent polyline SDF, preserving seamless joints.
     bool  tight_proxy{ true };
+    // Desktop only: populate a cheap old-preview-style inner diamond depth
+    // map, then use it to reject fully hidden detailed-bead proxy fragments.
+    // The diamonds are deliberately shrunken inside the SDF bead, so this
+    // changes work only, never the rendered surface.
+    bool  inner_core_depth_guard{ true };
+};
+
+// GPU timings for one or more consecutive depth buckets. The explicit profiler
+// groups small ranges so its queries do not become a material frame cost.
+struct FrameRenderBucketProfile
+{
+    size_t first_bucket{ 0 };
+    size_t last_bucket{ 0 };
+    size_t instance_count{ 0 };
+    double depth_snapshot_ms{ 0.0 };
+    double render_ms{ 0.0 };
 };
 
 // Per-frame renderer timings. Values are populated only while explicit frame
@@ -122,8 +151,10 @@ struct FrameRenderProfile
     double nearest_bucket_ms{ 0.0 };
     double guarded_buckets_ms{ 0.0 };
     double depth_snapshot_ms{ 0.0 };
+    double inner_core_depth_ms{ 0.0 };
     double options_ms{ 0.0 };
     size_t bucket_count{ 0 };
+    std::vector<FrameRenderBucketProfile> buckets;
 };
 
 //

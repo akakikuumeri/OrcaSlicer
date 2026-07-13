@@ -26,6 +26,10 @@ public:
     void init();
     void shutdown();
     void render(size_t count);
+    // Four-sided, open-ended prism used by the conservative inner-depth
+    // prepass. Its diamond cross section is strictly inside every supported
+    // detailed bead profile, so it can only hide work, never visible material.
+    void render_diamond(size_t count);
 
     size_t size_in_bytes_gpu() const { return m_size_in_bytes_gpu; }
 
@@ -33,6 +37,9 @@ private:
     unsigned int m_vao_id{ 0 };
     unsigned int m_vbo_id{ 0 };
     int m_vertex_count{ 0 };
+    unsigned int m_diamond_vao_id{ 0 };
+    unsigned int m_diamond_vbo_id{ 0 };
+    int m_diamond_vertex_count{ 0 };
     size_t m_size_in_bytes_gpu{ 0 };
 };
 
