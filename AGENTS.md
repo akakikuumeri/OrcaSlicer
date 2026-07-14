@@ -83,6 +83,19 @@ To build and launch the app after renderer changes:
 matched pair. Never build only `OrcaSlicer.vcxproj`: an old launcher can load a
 new DLL and fail at startup with an unhandled software exception.
 
+Before launching, check for an existing instance with
+`Get-Process -Name orca-slicer -ErrorAction SilentlyContinue`. Do not launch a
+second copy as a health check: OrcaSlicer intentionally terminates that copy
+with exit code `-1` while the first instance holds its single-instance lock.
+Only terminate the existing process when the user has asked for it. For a
+non-blocking launch, use `Start-Process` from `build\src\Release`, retain its
+PID, then verify that *that PID* remains running after a few seconds. This
+also verifies that the freshly built launcher and DLL were used.
+
+The `resources` directory under `build\src\Release` is a reparse point in
+this checkout. When changing GLSL, confirm the built app sees the edited
+shader through that path before visual QA; do not make a second resource copy.
+
 The build helper starts the Visual Studio x64 toolchain and collapses the
 duplicate `Path`/`PATH` entries that otherwise make MSBuild fail with
 `MSB6001`. If it fails, do not retry with CMake, reconfigure, copy build

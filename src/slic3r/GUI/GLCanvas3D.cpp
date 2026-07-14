@@ -1231,6 +1231,14 @@ GLCanvas3D::~GLCanvas3D()
             glsafe(::glDeleteTextures(1, &m_ssao_depth_texture_id));
             m_ssao_depth_texture_id = 0;
         }
+        if (m_ssao_ao_texture_id != 0) {
+            glsafe(::glDeleteTextures(1, &m_ssao_ao_texture_id));
+            m_ssao_ao_texture_id = 0;
+        }
+        if (m_ssao_framebuffer_id != 0) {
+            glsafe(::glDeleteFramebuffers(1, &m_ssao_framebuffer_id));
+            m_ssao_framebuffer_id = 0;
+        }
         m_plate_shadow_mask.reset();
     }
     m_plate_shadow_mask_key.clear();
@@ -2072,7 +2080,50 @@ void GLCanvas3D::render(bool only_init)
         _render_bed(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), m_show_world_axes);
         _render_platelist(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), only_current, true, hover_id);
         // BBS: GUI refactor: add canvas size as parameters
-        _render_gcode(cnv_size.get_width(), cnv_size.get_height());
+        // SSAO must run after toolpaths and before ImGui (legend/sliders). AO after
+        // UI used leftover 3D depth under panels → flickering dark veils on screen.
+        const int gcode_right_margin = SLIDER_RIGHT_MARGIN * GCODE_VIEWER_SLIDER_SCALE;
+        m_gcode_viewer.render_extrusion_geometry(cnv_size.get_width(), cnv_size.get_height());
+        // The SSAO pass snapshots the framebuffer that received this frame's
+        // toolpaths, including the low-cost mesh used while navigating. It
+        // therefore stays enabled across full, cached, and fast-preview modes.
+        if (_is_toolpath_ssao_enabled())
+            _render_toolpath_ssao_pass(static_cast<unsigned int>(cnv_size.get_width()), static_cast<unsigned int>(cnv_size.get_height()),
+                                       m_gcode_viewer.get_toolpath_ssao_depth_texture_this_frame());
+        m_gcode_viewer.render_overlay_ui(cnv_size.get_width(), cnv_size.get_height(), gcode_right_margin);
+
+        // Apply this frame's layer/moves slider drag now that render_overlay_ui()
+        // has processed it. This used to live in _render_gcode(), which is no
+        // longer called anywhere after the render_extrusion_geometry()/
+        // render_overlay_ui() split -- the sliders kept drawing and dragging
+        // correctly (their own ImGui state), but the dragged value was never
+        // fed back into the toolpath viewer, so nothing ever appeared to change.
+        {
+            IMSlider* layers_slider = m_gcode_viewer.get_layers_slider();
+            IMSlider* moves_slider = m_gcode_viewer.get_moves_slider();
+
+            if (layers_slider->is_need_post_tick_event()) {
+                auto evt = new wxCommandEvent(EVT_CUSTOMEVT_TICKSCHANGED, m_canvas->GetId());
+                evt->SetInt((int)layers_slider->get_post_tick_event_type());
+                wxPostEvent(m_canvas, *evt);
+                layers_slider->reset_post_tick_event();
+            }
+
+            if (layers_slider->is_dirty()) {
+                set_volumes_z_range({ layers_slider->GetLowerValueD(), layers_slider->GetHigherValueD() });
+                if (m_gcode_viewer.has_data()) {
+                    m_gcode_viewer.set_layers_z_range({ static_cast<unsigned int>(layers_slider->GetLowerValue()), static_cast<unsigned int>(layers_slider->GetHigherValue()) });
+                }
+                layers_slider->set_as_dirty(false);
+                post_event(SimpleEvent(EVT_GLCANVAS_UPDATE));
+            }
+
+            if (moves_slider->is_dirty()) {
+                moves_slider->set_as_dirty(false);
+                m_gcode_viewer.update_sequential_view_current((moves_slider->GetLowerValueD() - 1.0), static_cast<unsigned int>(moves_slider->GetHigherValueD() - 1.0));
+                post_event(SimpleEvent(EVT_GLCANVAS_UPDATE));
+            }
+        }
     }
     /* assemble render*/
     else if (m_canvas_type == ECanvasType::CanvasAssembleView) {
@@ -2122,8 +2173,7 @@ void GLCanvas3D::render(bool only_init)
     if (_is_ssao_enabled() && !_is_toolpath_ssao_enabled())
         _render_ssao_pass(static_cast<unsigned int>(cnv_size.get_width()), static_cast<unsigned int>(cnv_size.get_height()));
 
-    if (_is_toolpath_ssao_enabled())
-        _render_toolpath_ssao_pass(static_cast<unsigned int>(cnv_size.get_width()), static_cast<unsigned int>(cnv_size.get_height()));
+    // Toolpath SSAO is applied inside the Preview branch (before ImGui).
 
     if (_is_fxaa_enabled())
         _render_fxaa_pass(static_cast<unsigned int>(cnv_size.get_width()), static_cast<unsigned int>(cnv_size.get_height()));
@@ -3203,6 +3253,35 @@ void GLCanvas3D::unbind_event_handlers()
     }
 }
 
+bool GLCanvas3D::is_camera_navigating() const
+{
+    // wxWidgets sends the same mouse-down/drag events to this canvas whether
+    // the click landed on the 3D viewport or on an ImGui overlay (layer/moves
+    // slider, legend) drawn on top of it -- on_mouse() has no early return for
+    // that case (unlike on_mouse_wheel()). is_any_item_active() is true only
+    // while a widget has actually captured input (e.g. a slider handle held
+    // down), so it correctly distinguishes "dragging the 3D view" from
+    // "dragging a slider" -- unlike want_mouse(), it does NOT go true merely
+    // because the cursor passes over an ImGui panel's screen region while
+    // orbiting the camera (that false positive forced every camera-drag frame
+    // through the expensive synchronous path, defeating the fast preview).
+    static bool last_dragging = false;
+    static bool last_item_active = false;
+    const bool item_active = wxGetApp().imgui()->is_any_item_active();
+    if (m_mouse.dragging != last_dragging || item_active != last_item_active) {
+        fprintf(stderr, "[DIAG] is_camera_navigating: m_mouse.dragging=%d is_any_item_active=%d\n",
+                m_mouse.dragging, item_active);
+        last_dragging = m_mouse.dragging;
+        last_item_active = item_active;
+    }
+    if (m_mouse.dragging && !item_active)
+        return true;
+    if (m_mouse3d_controller_active)
+        return true;
+    constexpr std::chrono::milliseconds wheel_active_window{ 200 };
+    return std::chrono::steady_clock::now() - m_last_wheel_zoom_time < wheel_active_window;
+}
+
 void GLCanvas3D::on_idle(wxIdleEvent& evt)
 {
     if (!m_initialized)
@@ -3216,6 +3295,7 @@ void GLCanvas3D::on_idle(wxIdleEvent& evt)
     m_dirty |= wxGetApp().plater()->get_collapse_toolbar().update_items_state();
     _update_imgui_select_plate_toolbar();
     bool mouse3d_controller_applied = wxGetApp().plater()->get_mouse3d_controller().apply(wxGetApp().plater()->get_camera());
+    m_mouse3d_controller_active = mouse3d_controller_applied;
     m_dirty |= mouse3d_controller_applied;
     m_dirty |= wxGetApp().plater()->get_notification_manager()->update_notifications(*this);
     auto gizmo = wxGetApp().plater()->get_view3D_canvas3D()->get_gizmos_manager().get_current();
@@ -3231,9 +3311,10 @@ void GLCanvas3D::on_idle(wxIdleEvent& evt)
         return;
 
 #if ENABLE_ENHANCED_IMGUI_SLIDER_FLOAT
-    // this needs to be done here.
-    // during the render launched by the refresh the value may be set again
-    wxGetApp().imgui()->reset_requires_extra_frame();
+    // Defer clearing until we actually refresh. The FPS-cap early return below
+    // used to wipe this flag without painting, dropping ImGui-driven extra frames
+    // (debug toggles, sliders) so the UI looked like it cancelled.
+    // Cleared after a successful refresh attempt.
 #endif // ENABLE_ENHANCED_IMGUI_SLIDER_FLOAT
 
     const int fps_cap = _get_effective_fps_cap();
@@ -3251,6 +3332,10 @@ void GLCanvas3D::on_idle(wxIdleEvent& evt)
         // Pace by frame-start interval so rendering time is part of the target budget.
         m_last_frame_start_time = now;
     }
+
+#if ENABLE_ENHANCED_IMGUI_SLIDER_FLOAT
+    wxGetApp().imgui()->reset_requires_extra_frame();
+#endif // ENABLE_ENHANCED_IMGUI_SLIDER_FLOAT
 
     _refresh_if_shown_on_screen();
 
@@ -3988,6 +4073,7 @@ void GLCanvas3D::on_mouse_wheel(wxMouseEvent& evt)
         return;
     }
     // Calculate the zoom delta and apply it to the current zoom factor
+    m_last_wheel_zoom_time = std::chrono::steady_clock::now();
     double direction_factor = wxGetApp().app_config->get_bool("reverse_mouse_wheel_zoom") ? -1.0 : 1.0;
     auto delta = direction_factor * (double)evt.GetWheelRotation() / (double)evt.GetWheelDelta();
     bool zoom_to_mouse = wxGetApp().app_config->get("zoom_to_mouse") == "true";
@@ -7521,6 +7607,11 @@ bool GLCanvas3D::_is_fxaa_enabled() const
 
 bool GLCanvas3D::_is_ssao_enabled() const
 {
+    // Preview is orthographic and owns toolpath SSAO (legend checkbox). The
+    // Preferences/Realistic phong SSAO shader only linearizes perspective depth;
+    // running it here paints flickering dark veils even with toolpath SSAO off.
+    if (m_canvas_type == ECanvasType::CanvasPreview)
+        return false;
     if (wxGetApp().app_config == nullptr)
         return false;
     return wxGetApp().app_config->get_bool(SETTING_OPENGL_REALISTIC_MODE) &&
@@ -7534,6 +7625,70 @@ bool GLCanvas3D::_is_toolpath_ssao_enabled() const
     if (!m_gcode_viewer.has_data())
         return false;
     return m_gcode_viewer.get_extrusion_render_settings().ssao_enabled;
+}
+
+void GLCanvas3D::_render_plate_stencil_mask(GLShaderProgram& shader, const Transform3d& view_matrix)
+{
+    const BuildVolume& build_volume = m_bed.build_volume();
+    if (!build_volume.valid())
+        return;
+
+    const std::string mask_key = build_volume.type() == BuildVolume_Type::Rectangle
+        ? (boost::format("rect|%1$.5f|%2$.5f|%3$.5f|%4$.5f")
+            % build_volume.bounding_volume().min.x()
+            % build_volume.bounding_volume().min.y()
+            % build_volume.bounding_volume().max.x()
+            % build_volume.bounding_volume().max.y()).str()
+        : (build_volume.type() == BuildVolume_Type::Circle
+            ? (boost::format("circle|%1$.5f|%2$.5f|%3$.5f")
+                % unscaled<double>(build_volume.circle().center.x())
+                % unscaled<double>(build_volume.circle().center.y())
+                % unscaled<double>(build_volume.circle().radius)).str()
+            : std::string("invalid"));
+
+    if (mask_key != m_plate_shadow_mask_key) {
+        m_plate_shadow_mask.reset();
+        m_plate_shadow_mask_key = mask_key;
+
+        GLModel::Geometry mask;
+        mask.format = { GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3 };
+
+        if (build_volume.type() == BuildVolume_Type::Rectangle) {
+            const BoundingBox3Base<Vec3d> bb = build_volume.bounding_volume();
+            mask.reserve_vertices(4);
+            mask.reserve_indices(6);
+            mask.add_vertex(Vec3f((float)bb.min.x(), (float)bb.min.y(), 0.0f));
+            mask.add_vertex(Vec3f((float)bb.max.x(), (float)bb.min.y(), 0.0f));
+            mask.add_vertex(Vec3f((float)bb.max.x(), (float)bb.max.y(), 0.0f));
+            mask.add_vertex(Vec3f((float)bb.min.x(), (float)bb.max.y(), 0.0f));
+            mask.add_triangle(0, 1, 2);
+            mask.add_triangle(0, 2, 3);
+        } else if (build_volume.type() == BuildVolume_Type::Circle) {
+            const Vec2f c = Vec2f(unscaled<float>(build_volume.circle().center.x()), unscaled<float>(build_volume.circle().center.y()));
+            const float r = unscaled<float>(build_volume.circle().radius);
+            const int segments = 64;
+            mask.reserve_vertices(segments + 1);
+            mask.reserve_indices(segments * 3);
+            mask.add_vertex(Vec3f(c.x(), c.y(), 0.0f));
+            for (int i = 0; i < segments; ++i) {
+                const float a = (2.0f * float(PI) * float(i)) / float(segments);
+                mask.add_vertex(Vec3f(c.x() + r * std::cos(a), c.y() + r * std::sin(a), 0.0f));
+            }
+            for (int i = 0; i < segments; ++i) {
+                const unsigned int i1 = 1 + i;
+                const unsigned int i2 = 1 + ((i + 1) % segments);
+                mask.add_triangle(0, i1, i2);
+            }
+        }
+
+        if (mask.vertices_count() > 0 && mask.indices_count() > 0)
+            m_plate_shadow_mask.init_from(std::move(mask));
+    }
+
+    if (m_plate_shadow_mask.is_initialized()) {
+        shader.set_uniform("view_model_matrix", view_matrix);
+        m_plate_shadow_mask.render(&shader);
+    }
 }
 
 int GLCanvas3D::_get_effective_fps_cap() const
@@ -7704,44 +7859,7 @@ void GLCanvas3D::_render_ssao_pass(unsigned int width, unsigned int height)
         if (flat != nullptr) {
             flat->start_using();
             flat->set_uniform("projection_matrix", camera.get_projection_matrix());
-
-            GLModel plate_mask;
-            GLModel::Geometry mask;
-            mask.format = { GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3 };
-
-            if (build_volume.type() == BuildVolume_Type::Rectangle) {
-                const BoundingBox3Base<Vec3d> bb = build_volume.bounding_volume();
-                mask.reserve_vertices(4);
-                mask.reserve_indices(6);
-                mask.add_vertex(Vec3f((float)bb.min.x(), (float)bb.min.y(), 0.0f));
-                mask.add_vertex(Vec3f((float)bb.max.x(), (float)bb.min.y(), 0.0f));
-                mask.add_vertex(Vec3f((float)bb.max.x(), (float)bb.max.y(), 0.0f));
-                mask.add_vertex(Vec3f((float)bb.min.x(), (float)bb.max.y(), 0.0f));
-                mask.add_triangle(0, 1, 2);
-                mask.add_triangle(0, 2, 3);
-            } else if (build_volume.type() == BuildVolume_Type::Circle) {
-                const Vec2f c = Vec2f(unscaled<float>(build_volume.circle().center.x()), unscaled<float>(build_volume.circle().center.y()));
-                const float r = unscaled<float>(build_volume.circle().radius);
-                const int segments = 64;
-                mask.reserve_vertices(segments + 1);
-                mask.reserve_indices(segments * 3);
-                mask.add_vertex(Vec3f(c.x(), c.y(), 0.0f));
-                for (int i = 0; i < segments; ++i) {
-                    const float a = (2.0f * float(PI) * float(i)) / float(segments);
-                    mask.add_vertex(Vec3f(c.x() + r * std::cos(a), c.y() + r * std::sin(a), 0.0f));
-                }
-                for (int i = 0; i < segments; ++i) {
-                    const unsigned int i1 = 1 + i;
-                    const unsigned int i2 = 1 + ((i + 1) % segments);
-                    mask.add_triangle(0, i1, i2);
-                }
-            }
-
-            if (mask.vertices_count() > 0 && mask.indices_count() > 0) {
-                plate_mask.init_from(std::move(mask));
-                flat->set_uniform("view_model_matrix", camera.get_view_matrix());
-                plate_mask.render(flat);
-            }
+            _render_plate_stencil_mask(*flat, camera.get_view_matrix());
             flat->stop_using();
         }
     }
@@ -7783,13 +7901,14 @@ void GLCanvas3D::_render_ssao_pass(unsigned int width, unsigned int height)
     glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
 }
 
-void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int height)
+void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int height, unsigned int depth_texture_id)
 {
     if (width == 0 || height == 0)
         return;
 
     GLShaderProgram* shader = wxGetApp().get_shader("toolpath_ssao");
-    if (shader == nullptr)
+    GLShaderProgram* blur_shader = wxGetApp().get_shader("toolpath_ssao_blur");
+    if (shader == nullptr || blur_shader == nullptr)
         return;
 
     if (m_ssao_color_texture_id == 0) {
@@ -7808,53 +7927,152 @@ void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int hei
         glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
         glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
     }
+    if (m_ssao_ao_texture_id == 0) {
+        glsafe(::glGenTextures(1, &m_ssao_ao_texture_id));
+        glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_ao_texture_id));
+        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+        glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+    }
+    if (m_ssao_framebuffer_id == 0)
+        glsafe(::glGenFramebuffers(1, &m_ssao_framebuffer_id));
 
     if (m_ssao_texture_size[0] != width || m_ssao_texture_size[1] != height) {
         glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
         glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
         glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_depth_texture_id));
         glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, width, height, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr));
+        glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_ao_texture_id));
+        glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
         m_ssao_texture_size = { { width, height } };
     }
 
     // Grab the scene via glCopyTexSubImage2D (like _render_ssao_pass):
     // glBlitFramebuffer with GL_DEPTH_BUFFER_BIT requires identical depth
     // formats and fails against the window's packed depth-stencil buffer.
+    //
+    // glCopyTexSubImage2D reads GL_READ_FRAMEBUFFER, not the target currently
+    // being drawn. The interactive preview temporarily uses its own FBO for a
+    // settled raymarched frame, so an old read binding could otherwise pair the
+    // fast mesh's colour with stale depth from that frame. Explicitly snapshot
+    // the current draw target so colour and depth always describe the same
+    // full, cached, or fast-preview image.
+    GLint draw_fbo = 0;
+    GLint read_fbo = 0;
+    glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
+    glsafe(::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo));
+    if (read_fbo != draw_fbo)
+        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
     glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
     glsafe(::glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_depth_texture_id));
-    glsafe(::glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height));
+    const unsigned int ssao_depth_texture_id = depth_texture_id != 0 ? depth_texture_id : m_ssao_depth_texture_id;
+    if (depth_texture_id == 0) {
+        glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_depth_texture_id));
+        glsafe(::glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height));
+    }
+    if (read_fbo != draw_fbo)
+        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo));
 
     const Camera& camera = wxGetApp().plater()->get_camera();
-    const float ao_intensity = m_gcode_viewer.get_extrusion_render_settings().ssao_intensity;
+    const auto& er = m_gcode_viewer.get_extrusion_render_settings();
+    const float ao_intensity = er.ssao_intensity;
+    const float ao_radius_mm = er.ssao_radius_mm;
+    const float ao_bias_mm = er.ssao_bias_mm;
+    const float ao_max_depth_mm = er.ssao_max_depth_mm;
 
-    glsafe(::glDisable(GL_DEPTH_TEST));
+    // Generate the micro-groove and broader horizon AO before compositing. The
+    // following pass owns the window stencil, so the plate remains untouched.
+    glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_ssao_framebuffer_id));
+    glsafe(::glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_ssao_ao_texture_id, 0));
+    if (::glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
+        return;
+    }
     glsafe(::glDisable(GL_BLEND));
-
+    glsafe(::glDisable(GL_DEPTH_TEST));
+    glsafe(::glDisable(GL_STENCIL_TEST));
     shader->start_using();
     shader->set_uniform("view_model_matrix", Transform3d::Identity());
     shader->set_uniform("projection_matrix", Transform3d::Identity());
-    shader->set_uniform("color_texture", 0);
-    shader->set_uniform("depth_texture", 1);
+    shader->set_uniform("depth_texture", 0);
     shader->set_uniform("inv_tex_size", Vec2f(1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height)));
     shader->set_uniform("z_near", camera.get_near_z());
     shader->set_uniform("z_far", camera.get_far_z());
     shader->set_uniform("ao_intensity", ao_intensity);
-    // Preview is usually orthographic; perspective depth linearization is wrong there.
+    shader->set_uniform("ao_radius_mm", ao_radius_mm);
+    shader->set_uniform("ao_bias_mm", ao_bias_mm);
+    shader->set_uniform("ao_max_depth_mm", ao_max_depth_mm);
+    shader->set_uniform("groove_strength", er.ssao_groove_strength);
+    shader->set_uniform("panel_radius_mm", er.ssao_panel_radius_mm);
+    shader->set_uniform("panel_max_depth_mm", er.ssao_panel_max_depth_mm);
+    shader->set_uniform("panel_strength", er.ssao_panel_strength);
+    shader->set_uniform("bed_contact_strength", er.ssao_bed_contact_strength);
     shader->set_uniform("is_ortho", camera.get_type() == Camera::EType::Ortho ? 1 : 0);
-    // Same convention as GCodeViewer: viewport px / near-plane width.
+    const auto& vp = camera.get_viewport();
+    const double px_w = (vp[2] > 0) ? static_cast<double>(vp[2]) : static_cast<double>(width);
     const double near_w = camera.get_near_width();
-    shader->set_uniform("px_per_mm", (near_w > 1e-9) ? static_cast<float>(static_cast<double>(width) / near_w) : 0.0f);
+    shader->set_uniform("px_per_mm", (near_w > 1e-9) ? static_cast<float>(px_w / near_w) : 0.0f);
+    shader->set_uniform("inverse_view_projection_matrix", (camera.get_projection_matrix() * camera.get_view_matrix()).inverse());
+    glsafe(::glActiveTexture(GL_TEXTURE0));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, ssao_depth_texture_id));
+    m_background.render();
+    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
+    shader->stop_using();
+    glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
+
+    // The red AO channel belongs to filament and the green channel belongs to
+    // the build plate. Composite both across the whole frame: all non-target
+    // pixels carry 1.0 in that channel. This deliberately avoids a plate
+    // stencil depth-test here. A settled toolpath frame is blitted from its
+    // own FBO, whose depth format may not copy to the window depth attachment;
+    // using that stale window depth for the stencil could classify a visible
+    // toolpath region as plate and leave a static, unshaded hole after zooming.
+    glsafe(::glDisable(GL_BLEND));
+    glsafe(::glDisable(GL_DEPTH_TEST));
+
+    blur_shader->start_using();
+    blur_shader->set_uniform("view_model_matrix", Transform3d::Identity());
+    blur_shader->set_uniform("projection_matrix", Transform3d::Identity());
+    blur_shader->set_uniform("color_texture", 0);
+    blur_shader->set_uniform("depth_texture", 1);
+    blur_shader->set_uniform("ao_texture", 2);
+    blur_shader->set_uniform("inv_tex_size", Vec2f(1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height)));
+    blur_shader->set_uniform("z_near", camera.get_near_z());
+    blur_shader->set_uniform("z_far", camera.get_far_z());
+    blur_shader->set_uniform("is_ortho", camera.get_type() == Camera::EType::Ortho ? 1 : 0);
+    blur_shader->set_uniform("composite_bed_contact", 0);
+    blur_shader->set_uniform("blur_sharpness", er.ssao_blur_sharpness);
 
     glsafe(::glActiveTexture(GL_TEXTURE0));
     glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
     glsafe(::glActiveTexture(GL_TEXTURE1));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_depth_texture_id));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, ssao_depth_texture_id));
+    glsafe(::glActiveTexture(GL_TEXTURE2));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_ao_texture_id));
     m_background.render();
+    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
+    glsafe(::glActiveTexture(GL_TEXTURE1));
     glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
     glsafe(::glActiveTexture(GL_TEXTURE0));
     glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
-    shader->stop_using();
+
+    // The green channel is 1.0 outside the plate, so this adds a contact
+    // shadow only to the bed without relying on window-depth stencil state.
+    blur_shader->set_uniform("composite_bed_contact", 1);
+    glsafe(::glActiveTexture(GL_TEXTURE0));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
+    glsafe(::glActiveTexture(GL_TEXTURE1));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, ssao_depth_texture_id));
+    glsafe(::glActiveTexture(GL_TEXTURE2));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_ao_texture_id));
+    m_background.render();
+    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
+    glsafe(::glActiveTexture(GL_TEXTURE1));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
+    glsafe(::glActiveTexture(GL_TEXTURE0));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
+    blur_shader->stop_using();
 
     glsafe(::glEnable(GL_DEPTH_TEST));
     glsafe(::glEnable(GL_BLEND));
@@ -8015,65 +8233,8 @@ void GLCanvas3D::_render_cast_shadows_on_plate(const Transform3d& view_matrix, c
     shader->set_uniform("projection_matrix", projection_matrix);
     
     // Draw the build plate (cached model to avoid per-frame uploads)
-    if (const BuildVolume& build_volume = m_bed.build_volume(); build_volume.valid()) {
-        const std::string mask_key = build_volume.type() == BuildVolume_Type::Rectangle
-            ? (boost::format("rect|%1$.5f|%2$.5f|%3$.5f|%4$.5f")
-                % build_volume.bounding_volume().min.x()
-                % build_volume.bounding_volume().min.y()
-                % build_volume.bounding_volume().max.x()
-                % build_volume.bounding_volume().max.y()).str()
-            : (build_volume.type() == BuildVolume_Type::Circle
-                ? (boost::format("circle|%1$.5f|%2$.5f|%3$.5f")
-                    % unscaled<double>(build_volume.circle().center.x())
-                    % unscaled<double>(build_volume.circle().center.y())
-                    % unscaled<double>(build_volume.circle().radius)).str()
-                : std::string("invalid"));
-
-        if (mask_key != m_plate_shadow_mask_key) {
-            m_plate_shadow_mask.reset();
-            m_plate_shadow_mask_key = mask_key;
-
-            GLModel::Geometry mask;
-            mask.format = { GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3 };
-
-            if (build_volume.type() == BuildVolume_Type::Rectangle) {
-                const BoundingBox3Base<Vec3d> bb = build_volume.bounding_volume();
-                mask.reserve_vertices(4);
-                mask.reserve_indices(6);
-                mask.add_vertex(Vec3f((float)bb.min.x(), (float)bb.min.y(), 0.0f));
-                mask.add_vertex(Vec3f((float)bb.max.x(), (float)bb.min.y(), 0.0f));
-                mask.add_vertex(Vec3f((float)bb.max.x(), (float)bb.max.y(), 0.0f));
-                mask.add_vertex(Vec3f((float)bb.min.x(), (float)bb.max.y(), 0.0f));
-                mask.add_triangle(0, 1, 2);
-                mask.add_triangle(0, 2, 3);
-            }
-            else if (build_volume.type() == BuildVolume_Type::Circle) {
-                const Vec2f c = Vec2f(unscaled<float>(build_volume.circle().center.x()), unscaled<float>(build_volume.circle().center.y()));
-                const float r = unscaled<float>(build_volume.circle().radius);
-                const int segments = 64;
-                mask.reserve_vertices(segments + 1);
-                mask.reserve_indices(segments * 3);
-                mask.add_vertex(Vec3f(c.x(), c.y(), 0.0f));
-                for (int i = 0; i < segments; ++i) {
-                    const float a = (2.0f * float(PI) * float(i)) / float(segments);
-                    mask.add_vertex(Vec3f(c.x() + r * std::cos(a), c.y() + r * std::sin(a), 0.0f));
-                }
-                for (int i = 0; i < segments; ++i) {
-                    const unsigned int i1 = 1 + i;
-                    const unsigned int i2 = 1 + ((i + 1) % segments);
-                    mask.add_triangle(0, i1, i2);
-                }
-            }
-
-            if (mask.vertices_count() > 0 && mask.indices_count() > 0)
-                m_plate_shadow_mask.init_from(std::move(mask));
-        }
-
-        if (m_plate_shadow_mask.is_initialized()) {
-            shader->set_uniform("view_model_matrix", view_matrix);
-            m_plate_shadow_mask.render(shader);
-        }
-    }
+    if (m_bed.build_volume().valid())
+        _render_plate_stencil_mask(*shader, view_matrix);
     
     // ============================================================
     // PASS 1: Project object shadows onto plate (increment stencil to 2)
@@ -8387,6 +8548,8 @@ void GLCanvas3D::_render_gcode(int canvas_width, int canvas_height)
     }
 
     if (layers_slider->is_dirty()) {
+        fprintf(stderr, "[DIAG] layers_slider is_dirty: lower=%.2f higher=%.2f has_data=%d\n",
+                layers_slider->GetLowerValueD(), layers_slider->GetHigherValueD(), m_gcode_viewer.has_data());
         set_volumes_z_range({layers_slider->GetLowerValueD(), layers_slider->GetHigherValueD()});
         if (m_gcode_viewer.has_data()) {
             m_gcode_viewer.set_layers_z_range({static_cast<unsigned int>(layers_slider->GetLowerValue()), static_cast<unsigned int>(layers_slider->GetHigherValue())});

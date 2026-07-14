@@ -104,6 +104,7 @@ class Preview : public wxPanel
     //BBS: add only gcode mode
     bool m_only_gcode { false };
     bool m_reload_paint_after_background_process_apply{false};
+    bool m_pending_reload_on_show{ false };
 
 public:
     enum class OptionType : unsigned int
@@ -159,12 +160,22 @@ public:
     void set_reload_paint_after_background_process_apply(bool flag) { m_reload_paint_after_background_process_apply = flag; }
     bool get_reload_paint_after_background_process_apply() { return m_reload_paint_after_background_process_apply; }
 
+    // True when load_print_as_fff() had real G-code data ready to show but
+    // skipped loading it because this panel was hidden at the time (its
+    // IsShown() gate). Nothing else retries that load once the panel becomes
+    // visible again, so callers must check this and force a real reload_print()
+    // -- otherwise the canvas keeps showing stale/shells-only geometry across
+    // a tab switch. Cleared by whoever consumes it.
+    bool has_pending_reload_on_show() const { return m_pending_reload_on_show; }
+    void clear_pending_reload_on_show() { m_pending_reload_on_show = false; }
+
 private:
     bool init(wxWindow* parent, Bed3D& bed, Model* model);
 
     void bind_event_handlers();
     void unbind_event_handlers();
     void on_size(wxSizeEvent& evt);
+    void on_show(wxShowEvent& evt);
     // Create/Update/Reset double slider on 3dPreview
     void check_layers_slider_values(std::vector<CustomGCode::Item>& ticks_from_model,
         const std::vector<double>& layers_z);

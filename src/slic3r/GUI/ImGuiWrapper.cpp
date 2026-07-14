@@ -928,21 +928,24 @@ bool ImGuiWrapper::glyph_button(wchar_t icon_char, ImVec2 icon_size)
     
     float  width  = icon_size.x + (padding.x + border_w) * 2.f;
     float  height = icon_size.y + (padding.y + border_w) * 2.f;
-    ImVec2 rc_min = ImGui::GetCursorScreenPos();
-    ImVec2 rc_max = ImVec2(rc_min.x + width, rc_min.y + height);
 
-    ImGui::Dummy(ImVec2(width, height));
+    // InvisibleButton (not IsMouseClicked): a press edge can otherwise fire on
+    // both the mouse-event paint and the follow-up dirty paint, flipping fold
+    // / reveal controls twice so they look like they cancelled immediately.
+    ImGui::PushID(static_cast<int>(icon_char));
+    const bool clicked = ImGui::InvisibleButton("##glyph", ImVec2(width, height));
+    ImGui::PopID();
+
+    const ImVec2 rc_min = ImGui::GetItemRectMin();
+    const ImVec2 rc_max = ImGui::GetItemRectMax();
 
     ImGuiCol bg_color     = ImGuiCol_Button;
     ImGuiCol border_color = ImGuiCol_Border;
-    bool     clicked      = false;
-
-    if (ImGui::IsMouseHoveringRect(rc_min, rc_max)) {
+    if (ImGui::IsItemHovered()) {
         bg_color = ImGuiCol_ButtonHovered;
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (ImGui::IsItemActive()) {
             bg_color     = ImGuiCol_ButtonActive;
             border_color = ImGuiCol_BorderShadow;
-            clicked      = true;
         }
     }
 
@@ -2062,6 +2065,11 @@ bool ImGuiWrapper::want_any_input() const
 {
     const auto io = ImGui::GetIO();
     return io.WantCaptureMouse || io.WantCaptureKeyboard || io.WantTextInput;
+}
+
+bool ImGuiWrapper::is_any_item_active() const
+{
+    return ImGui::IsAnyItemActive();
 }
 
 ImFontAtlasCustomRect* ImGuiWrapper::GetTextureCustomRect(const wchar_t& tex_id)

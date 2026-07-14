@@ -390,11 +390,13 @@ void Preview::on_tick_changed(Type type)
 void Preview::bind_event_handlers()
 {
     this->Bind(wxEVT_SIZE, &Preview::on_size, this);
+    this->Bind(wxEVT_SHOW, &Preview::on_show, this);
 }
 
 void Preview::unbind_event_handlers()
 {
     this->Unbind(wxEVT_SIZE, &Preview::on_size, this);
+    this->Unbind(wxEVT_SHOW, &Preview::on_show, this);
 }
 
 void Preview::show_sliders(bool show)
@@ -418,6 +420,28 @@ void Preview::on_size(wxSizeEvent& evt)
 {
     evt.Skip();
     Refresh();
+}
+
+void Preview::on_show(wxShowEvent& evt)
+{
+    evt.Skip();
+    if (!evt.IsShown())
+        return;
+
+    // Slicing can finish in the short interval before wx has made Preview
+    // visible. load_print_as_fff() records that result instead of touching a
+    // hidden GL canvas; consume it after the show event so a completed slice
+    // immediately loads and schedules its first toolpath frame.
+    CallAfter([this]() {
+        if (!IsShown() || !m_pending_reload_on_show)
+            return;
+        m_pending_reload_on_show = false;
+        reload_print(m_only_gcode);
+        if (m_canvas != nullptr) {
+            m_canvas->set_as_dirty();
+            m_canvas->request_extra_frame();
+        }
+    });
 }
 
 void Preview::check_layers_slider_values(std::vector<CustomGCode::Item>& ticks_from_model, const std::vector<double>& layers_z)
@@ -689,7 +713,11 @@ void Preview::load_print_as_fff(bool keep_z_range, bool only_gcode)
 
     std::vector<double> zs;
 
+    fprintf(stderr, "[DIAG] load_print_as_fff: IsShown=%d gcode_preview_data_valid=%d\n",
+            IsShown(), gcode_preview_data_valid);
+
     if (IsShown()) {
+        m_pending_reload_on_show = false;
         m_canvas->set_selected_extruder(0);
         bool is_slice_result_valid = wxGetApp().plater()->get_partplate_list().get_curr_plate()->is_slice_result_valid();
         if (gcode_preview_data_valid && (is_slice_result_valid || only_gcode)) {
@@ -742,6 +770,17 @@ void Preview::load_print_as_fff(bool keep_z_range, bool only_gcode)
         }
         else
             update_layers_slider(zs, keep_z_range);
+    }
+    else if (gcode_preview_data_valid &&
+             (wxGetApp().plater()->get_partplate_list().get_curr_plate()->is_slice_result_valid() || only_gcode)) {
+        // This panel is hidden right now (e.g. a background "Slice all" plate
+        // finished while the Prepare tab was active), so the real toolpath
+        // load above was skipped. Nothing else automatically retries it once
+        // this tab becomes visible again -- remember it so whoever switches
+        // us back to visible can force a real reload_print() instead of
+        // leaving the canvas on stale/shells-only geometry.
+        m_pending_reload_on_show = true;
+        fprintf(stderr, "[DIAG] load_print_as_fff: hidden, setting m_pending_reload_on_show=true\n");
     }
 }
 

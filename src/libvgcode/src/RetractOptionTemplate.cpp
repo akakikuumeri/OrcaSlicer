@@ -15,7 +15,7 @@ namespace libvgcode {
 namespace {
 
 // Surface of revolution around Z. Profiles are authored in normalized marker
-// units: the shader makes the widest base exactly 110% of the preceding
+// units: the shader makes the widest base exactly the preceding
 // extrusion width, while Z remains expressed in layer heights.
 void append_lathe_profile(const std::vector<std::pair<float, float>>& zr, uint16_t sectors,
                           std::vector<float>& vertices, std::vector<uint16_t>& indices)
@@ -79,34 +79,24 @@ void append_lathe_profile(const std::vector<std::pair<float, float>>& zr, uint16
 
 void build_layered_drop_mesh(std::vector<float>& vertices, std::vector<uint16_t>& indices)
 {
-    // Three continuously blended tiers: a broad cabochon foot, a smaller
-    // embedded cabochon, and a pointed top drop. The radius is never larger
-    // than 0.5, so the shader's 1.10 * extrusion-width scale makes the lowest
-    // tier 10% wider than the line immediately before the retract.
+    // A 1.2-layer-height squashed primary sphere followed by two overlapping
+    // onion beads. The widest radius is 0.5, so with the shader's width scale
+    // the primary sphere is exactly one preceding-extrusion width across.
     static const std::vector<std::pair<float, float>> profile{
-        { 0.00f, 0.16f }, // broad bottom cabochon, resting on the layer
-        { 0.05f, 0.34f },
-        { 0.13f, 0.48f },
-        { 0.22f, 0.50f }, // widest tier: 1.10 * the preceding extrusion width
-        { 0.34f, 0.47f },
-        { 0.47f, 0.39f },
-        { 0.58f, 0.33f },
-        { 0.64f, 0.30f },
-        // Each upper tier begins inside the radius of the lobe below it.
-        // This keeps the layers embedded rather than reading as Christmas-tree
-        // shelves when viewed side-on.
-        { 0.67f, 0.31f }, // smaller cabochon emerges from the first tier
-        { 0.74f, 0.36f },
-        { 0.85f, 0.34f },
-        { 0.96f, 0.29f },
-        { 1.06f, 0.25f },
-        { 1.10f, 0.24f },
-        { 1.12f, 0.19f }, // top droplet / Hanoi-tower tier
-        { 1.20f, 0.23f },
-        { 1.32f, 0.19f },
-        { 1.46f, 0.11f },
-        { 1.60f, 0.04f },
-        { 1.70f, 0.00f }, // pointed tip
+        { 0.00f, 0.00f },
+        { 0.10f, 0.28f },
+        { 0.30f, 0.45f },
+        { 0.60f, 0.50f }, // primary squashed sphere equator
+        { 0.90f, 0.45f },
+        { 1.10f, 0.28f },
+        { 1.20f, 0.12f }, // primary sphere top: 1.2 layer heights
+        { 1.27f, 0.24f }, // first onion bead, embedded in the primary
+        { 1.38f, 0.30f },
+        { 1.50f, 0.23f },
+        { 1.58f, 0.12f },
+        { 1.64f, 0.18f }, // second onion bead
+        { 1.73f, 0.20f },
+        { 1.80f, 0.00f }, // total marker height: 1.8 layer heights
     };
 
     append_lathe_profile(profile, 28, vertices, indices);

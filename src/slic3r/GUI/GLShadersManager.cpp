@@ -64,6 +64,7 @@ std::pair<bool, std::string> GLShadersManager::init()
     // used to apply screen-space ambient occlusion in post process
     valid &= append_shader("ssao", { prefix + "ssao.vs", prefix + "ssao.fs" });
     append_optional_shader("toolpath_ssao", { prefix + "toolpath_ssao.vs", prefix + "toolpath_ssao.fs" });
+    append_optional_shader("toolpath_ssao_blur", { prefix + "toolpath_ssao.vs", prefix + "toolpath_ssao_blur.fs" });
     // used to render 3D scene background
     valid &= append_shader("background", { prefix + "background.vs", prefix + "background.fs" });
 #if SLIC3R_OPENGL_ES

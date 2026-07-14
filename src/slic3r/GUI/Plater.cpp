@@ -9202,6 +9202,19 @@ void Plater::priv::set_current_panel(wxPanel* panel, bool no_slice)
 
     //BBS: add slice logic when switch to preview page
     auto do_reslice = [this, no_slice]() {
+            fprintf(stderr, "[DIAG] do_reslice: has_pending_reload_on_show=%d\n",
+                    this->preview->has_pending_reload_on_show());
+            // A background slice finished while this Preview panel was hidden
+            // (its IsShown() gate in load_print_as_fff() skipped the real
+            // toolpath load) -- force it now that we're becoming/staying the
+            // active panel, before any of the branches below, so the canvas
+            // never gets stuck showing stale/shells-only geometry across a
+            // tab switch.
+            if (this->preview->has_pending_reload_on_show()) {
+                this->preview->clear_pending_reload_on_show();
+                this->preview->reload_print();
+            }
+
             // see: Plater::priv::object_list_changed()
             // FIXME: it may be better to have a single function making this check and let it be called wherever needed
             bool export_in_progress = this->background_process.is_export_scheduled();

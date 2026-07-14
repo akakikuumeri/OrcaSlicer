@@ -207,6 +207,11 @@ private:
 
     ConfigOptionMode m_user_mode;
     bool m_fold = {false};
+    // Legend disclosure state owned here — ImGui TreeNode open flags flip twice
+    // under Preview's mouse-event render + dirty extra frame, so the triangle
+    // snaps shut after one frame.
+    bool m_legend_shading_open{ false };
+    bool m_legend_chunking_open{ false };
 
     size_t m_extruders_count;
     std::vector<float> m_filament_diameters;
@@ -279,10 +284,12 @@ mutable bool m_no_render_path { false };
         size_t settled_content_serial{ 0 };
     };
     InteractivePreview m_interactive_preview;
+    // When a cached full-quality frame is presented, SSAO must sample this
+    // FBO depth texture instead of the window depth left by the fast frame.
+    unsigned int m_toolpath_ssao_depth_texture_this_frame{ 0 };
     // Bumped when toolpath pixels change for reasons other than the camera
     // (settings, reload). Forces the idle blit cache to rebuild.
     size_t m_toolpath_content_serial{ 0 };
-
     // Opt-in visual aid for the desktop tight-proxy renderer. It selects the
     // edge under the mouse, outlines its physical proxy, and asks libvgcode
     // for the actual parent SDF chunk instead of reimplementing chunking here.
@@ -335,12 +342,16 @@ public:
     void render_all_plates_stats(const std::vector<const GCodeProcessorResult*>& gcode_result_list, bool show = true) const;
     //BBS: GUI refactor: add canvas width and height
     void render(int canvas_width, int canvas_height, int right_margin);
+    // Split so the canvas can run toolpath SSAO after 3D content and before ImGui.
+    // Applying AO after the legend darkened UI panels from stale depth (flickering veils).
+    void render_extrusion_geometry(int canvas_width, int canvas_height);
+    void render_overlay_ui(int canvas_width, int canvas_height, int right_margin);
+    unsigned int get_toolpath_ssao_depth_texture_this_frame() const { return m_toolpath_ssao_depth_texture_this_frame; }
     //BBS
     // void _render_calibration_thumbnail_internal(ThumbnailData& thumbnail_data, const ThumbnailsParams& thumbnail_params, PartPlateList& partplate_list, OpenGLManager& opengl_manager);
     // void _render_calibration_thumbnail_framebuffer(ThumbnailData& thumbnail_data, unsigned int w, unsigned int h, const ThumbnailsParams& thumbnail_params, PartPlateList& partplate_list, OpenGLManager& opengl_manager);
     // void render_calibration_thumbnail(ThumbnailData& thumbnail_data, unsigned int w, unsigned int h, const ThumbnailsParams& thumbnail_params, PartPlateList& partplate_list, OpenGLManager& opengl_manager);
     bool has_data() const { return !m_viewer.get_extrusion_roles().empty(); }
-
     bool can_export_toolpaths() const;
     std::vector<int> get_plater_extruder();
 

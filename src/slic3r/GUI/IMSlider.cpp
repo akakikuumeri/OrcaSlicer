@@ -178,6 +178,7 @@ int IMSlider::GetActiveValue() const
 
 void IMSlider::SetLowerValue(const int lower_val)
 {
+    fprintf(stderr, "[DIAG] IMSlider::SetLowerValue(%d)\n", lower_val);
     m_lower_value = lower_val;
     correct_lower_value();
     set_as_dirty();
@@ -185,6 +186,7 @@ void IMSlider::SetLowerValue(const int lower_val)
 
 void IMSlider::SetHigherValue(const int higher_val)
 {
+    fprintf(stderr, "[DIAG] IMSlider::SetHigherValue(%d)\n", higher_val);
     m_higher_value = higher_val;
     correct_higher_value();
     set_as_dirty();

@@ -414,6 +414,10 @@ private:
     int m_uni_segments_backlight_id{ -1 };
     int m_uni_segments_rim_id{ -1 };
     int m_uni_segments_window_reflection_id{ -1 };
+    int m_uni_segments_surface_grain_id{ -1 };
+    int m_uni_segments_surface_grain_scale_id{ -1 };
+    int m_uni_segments_surface_grain_strength_id{ -1 };
+    int m_uni_segments_weld_bead_ripples_id{ -1 };
     int m_uni_segments_lod_min_bead_px_id{ -1 };
     int m_uni_segments_debug_chunk_tint_id{ -1 };
     int m_uni_segments_debug_highlight_chunk_start_id{ -1 };
@@ -461,6 +465,10 @@ private:
     int m_uni_vanilla_tube_height_width_angle_tex_id{ -1 };
     int m_uni_vanilla_tube_color_tex_id{ -1 };
     int m_uni_vanilla_tube_segment_index_tex_id{ -1 };
+    int m_uni_vanilla_tube_fast_ambient_id{ -1 };
+    int m_uni_vanilla_tube_fast_diffuse_id{ -1 };
+    int m_uni_vanilla_tube_fast_specular_id{ -1 };
+    int m_uni_vanilla_tube_fast_shininess_id{ -1 };
     // Conservative / bounding / vanilla proxy wireframe overlays.
     int m_uni_wf_conserv_view_matrix_id{ -1 };
     int m_uni_wf_conserv_projection_matrix_id{ -1 };
@@ -504,6 +512,9 @@ private:
     int m_uni_options_segment_index_tex_id{ -1 };
     int m_uni_options_marker_absolute_mm_id{ -1 };
     int m_uni_options_marker_size_factor_id{ -1 };
+    int m_uni_options_surface_grain_id{ -1 };
+    int m_uni_options_surface_grain_scale_id{ -1 };
+    int m_uni_options_surface_grain_strength_id{ -1 };
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     //
     // Caches for OpenGL uniforms id for cog marker shader 

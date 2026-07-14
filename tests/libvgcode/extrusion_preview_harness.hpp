@@ -22,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -288,12 +289,16 @@ void main()
 )";
 
 inline const char* Toolpath_SSAO_Fragment_Shader = R"(#version 150
+// Keep this source in lockstep with resources/shaders/140/toolpath_ssao.fs.
 uniform sampler2D color_texture;
 uniform sampler2D depth_texture;
 uniform vec2 inv_tex_size;
 uniform float z_near;
 uniform float z_far;
 uniform float ao_intensity;
+uniform float ao_radius_mm;
+uniform float ao_bias_mm;
+uniform float ao_max_depth_mm;
 uniform int is_ortho;
 uniform float px_per_mm;
 in vec2 tex_coord;
@@ -319,47 +324,6 @@ bool is_background(float d)
     return d >= z_far * 0.995;
 }
 
-float accumulate_scale(vec2 center_uv, float depth_c, vec3 normal,
-                       float radius_mm, float disocclude_mm, float mm_per_px)
-{
-    float radius_px = max(radius_mm / mm_per_px, 1.0);
-    vec2 offsets[8];
-    offsets[0] = vec2( 1.0,  0.0);
-    offsets[1] = vec2(-1.0,  0.0);
-    offsets[2] = vec2( 0.0,  1.0);
-    offsets[3] = vec2( 0.0, -1.0);
-    offsets[4] = vec2( 0.7,  0.7);
-    offsets[5] = vec2(-0.7,  0.7);
-    offsets[6] = vec2( 0.7, -0.7);
-    offsets[7] = vec2(-0.7, -0.7);
-
-    float occlusion = 0.0;
-    int samples = 0;
-    for (int i = 0; i < 8; ++i) {
-        vec2 off_px = offsets[i] * radius_px;
-        vec2 uv = center_uv + off_px * inv_tex_size;
-        if (uv.x < 0.001 || uv.y < 0.001 || uv.x > 0.999 || uv.y > 0.999)
-            continue;
-        float sd = sample_depth(uv);
-        if (is_background(sd))
-            continue;
-        samples += 1;
-        vec3 v = vec3(off_px.x * mm_per_px, off_px.y * mm_per_px, sd - depth_c);
-        if (dot(normal, v) >= 0.0)
-            continue;
-        float diff = depth_c - sd;
-        if (diff <= 0.0 || diff > disocclude_mm)
-            continue;
-        float dist = length(v);
-        float depth_w = 1.0 - diff / disocclude_mm;
-        float dist_w = 1.0 - clamp(dist / (radius_mm * 2.2), 0.0, 1.0);
-        occlusion += depth_w * dist_w;
-    }
-    if (samples == 0)
-        return 0.0;
-    return occlusion / float(samples);
-}
-
 void main()
 {
     vec3 base = texture(color_texture, tex_coord).rgb;
@@ -368,28 +332,53 @@ void main()
         frag_color = vec4(base, 1.0);
         return;
     }
-    float mm_per_px = (px_per_mm > 1e-4) ? (1.0 / px_per_mm) : 0.25;
-    float d_x = sample_depth(tex_coord + vec2(inv_tex_size.x, 0.0));
-    float d_y = sample_depth(tex_coord + vec2(0.0, inv_tex_size.y));
-    if (is_background(d_x) || is_background(d_y)) {
-        frag_color = vec4(base, 1.0);
-        return;
+
+    float local_px_per_mm = max(px_per_mm, 1e-4);
+    if (is_ortho == 0)
+        local_px_per_mm *= z_near / max(depth_c, z_near);
+    float mm_per_px = 1.0 / local_px_per_mm;
+    float radius_mm = max(ao_radius_mm, 0.05);
+    float bias_mm = max(ao_bias_mm, 0.0);
+    float max_depth_mm = max(ao_max_depth_mm, bias_mm + 1e-4);
+    float radius_px = clamp(radius_mm / mm_per_px, 1.0, 24.0);
+
+    const vec2 offsets[8] = vec2[](
+        vec2( 1.0,  0.0), vec2(-1.0,  0.0),
+        vec2( 0.0,  1.0), vec2( 0.0, -1.0),
+        vec2( 0.71, 0.71), vec2(-0.71, 0.71),
+        vec2( 0.71,-0.71), vec2(-0.71,-0.71)
+    );
+
+    float occlusion = 0.0;
+    const float inner_scale = 0.48;
+    const float outer_weight = 0.55;
+    const float normalizer = 8.0 * (1.0 + outer_weight);
+    float depth_band_mm = max(max_depth_mm - bias_mm, 1e-4);
+    float onset_mm = min(max(0.015, min(0.25 * radius_mm, 0.35 * max_depth_mm)), 0.45 * depth_band_mm);
+    float cutoff_mm = min(max(0.04, min(0.35 * radius_mm, 0.30 * max_depth_mm)), 0.45 * depth_band_mm);
+    float cutoff_start = max(bias_mm + onset_mm, max_depth_mm - cutoff_mm);
+
+    for (int i = 0; i < 8; ++i) {
+        for (int ring = 0; ring < 2; ++ring) {
+            float scale = ring == 0 ? inner_scale : 1.0;
+            float weight = ring == 0 ? 1.0 : outer_weight;
+            vec2 uv = tex_coord + offsets[i] * inv_tex_size * radius_px * scale;
+            if (uv.x < 0.001 || uv.y < 0.001 || uv.x > 0.999 || uv.y > 0.999)
+                continue;
+
+            float sd = sample_depth(uv);
+            if (is_background(sd))
+                continue;
+
+            float diff = depth_c - sd;
+            float near_fade = smoothstep(bias_mm, bias_mm + onset_mm, diff);
+            float far_fade = 1.0 - smoothstep(cutoff_start, max_depth_mm, diff);
+            occlusion += weight * near_fade * far_fade;
+        }
     }
-    vec3 normal = cross(vec3(mm_per_px, 0.0, d_x - depth_c),
-                        vec3(0.0, mm_per_px, d_y - depth_c));
-    float nlen = length(normal);
-    if (nlen < 1e-6) {
-        frag_color = vec4(base, 1.0);
-        return;
-    }
-    normal /= nlen;
-    float bead_ao    = accumulate_scale(tex_coord, depth_c, normal, 0.40, 0.28, mm_per_px);
-    float feature_ao = accumulate_scale(tex_coord, depth_c, normal, 6.0,  4.0,  mm_per_px);
-    float cavity_ao  = accumulate_scale(tex_coord, depth_c, normal, 22.0, 14.0, mm_per_px);
-    float occlusion = bead_ao * 0.40 + feature_ao * 0.35 + cavity_ao * 0.25;
-    float bead_px = 0.40 / mm_per_px;
-    float resolve = clamp(bead_px / 2.0, 0.35, 1.0);
-    float ao = 1.0 - occlusion * clamp(ao_intensity, 0.0, 1.0) * 1.25 * resolve;
+
+    occlusion = clamp(occlusion / normalizer, 0.0, 1.0);
+    float ao = 1.0 - occlusion * clamp(ao_intensity, 0.0, 1.0);
     ao = clamp(ao, 0.42, 1.0);
     frag_color = vec4(base * ao, 1.0);
 }
@@ -581,6 +570,21 @@ struct RenderOptions
     // Renders via Viewer::render_fast_preview (unshaded-mesh interactive
     // stand-in) instead of the normal SDF raymarch. Desktop only.
     bool  fast_preview       = false;
+    // Raymarch Phong terms (see ExtrusionRenderSettings). Defaults mirror the
+    // struct defaults ("current ray settings") so existing scenes are unaffected.
+    float ambient            = 0.15f;
+    float diffuse            = 0.65f;
+    float specular           = 0.3f;
+    float shininess          = 110.0f;
+    float backlight          = 0.35f;
+    float rim                = 0.35f;
+    bool  window_reflection  = true;
+    // Fast/vanilla-preview Phong terms, independent of the raymarch ones
+    // above. Mirrors the shipped ExtrusionRenderSettings defaults (see Types.hpp).
+    float fast_ambient       = 0.45f;
+    float fast_diffuse       = 0.6f;
+    float fast_specular      = 0.6f;
+    float fast_shininess     = 20.0f;
 };
 
 inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData& path_data,
@@ -609,6 +613,17 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.overlap            = opts.overlap;
     er.lod_min_bead_px    = opts.lod_min_bead_px;
     er.debug_chunk_tint = opts.debug_chunk_tint;
+    er.ambient            = opts.ambient;
+    er.diffuse            = opts.diffuse;
+    er.specular           = opts.specular;
+    er.shininess          = opts.shininess;
+    er.backlight          = opts.backlight;
+    er.rim                = opts.rim;
+    er.window_reflection  = opts.window_reflection;
+    er.fast_ambient       = opts.fast_ambient;
+    er.fast_diffuse       = opts.fast_diffuse;
+    er.fast_specular      = opts.fast_specular;
+    er.fast_shininess     = opts.fast_shininess;
     viewer.set_extrusion_render_settings(er);
     if (viewer.get_extrusion_render_settings().inner_core_depth_guard != opts.inner_core_depth_guard)
         throw std::runtime_error("inner-core depth guard setting was not retained by Viewer");
@@ -776,9 +791,10 @@ inline void render_retract_marker_preview(const std::filesystem::path& output_pa
 
 // Renders the same gentle-arc scene and camera twice, once through the
 // normal SDF raymarch and once through Viewer::render_fast_preview, so the
-// two PNGs can be eyeballed side by side. There is no pixel-equivalence
-// assertion here -- the fast preview is a deliberately cheaper approximation
-// (conservative diamond core, flat shading), not expected to match exactly.
+// two PNGs can be eyeballed side by side. SSAO is enabled in both paths to
+// exercise the current-frame depth source of the fast preview as well. There
+// is no pixel-equivalence assertion here -- the fast preview is a deliberately
+// cheaper approximation, not expected to match exactly.
 inline void render_fast_preview_scene(const std::filesystem::path& full_output_path,
                                       const std::filesystem::path& fast_output_path,
                                       int width = 960, int height = 720)
@@ -797,6 +813,7 @@ inline void render_fast_preview_scene(const std::filesystem::path& full_output_p
     RenderOptions opts;
     opts.width = width;
     opts.height = height;
+    opts.ssao_enabled = true;
     render_preview_png(full_output_path, path, eye, center, opts);
     opts.fast_preview = true;
     render_preview_png(fast_output_path, path, eye, center, opts);
@@ -852,6 +869,239 @@ inline ImageDifference compare_rgba(const std::vector<uint8_t>& expected, const 
     }
     difference.mean_channel_delta = static_cast<double>(total_delta) / expected.size();
     return difference;
+}
+
+// --- Shading match: bring the fast/vanilla preview and the raymarch preview
+// closer to the same look. The two use structurally different lighting
+// models (classic Phong w/ per-color specular tint vs Blinn-Phong w/
+// white-tinted specular + rim/backlight/window-reflection terms the vanilla
+// renderer lacks entirely), so this is an empirical best-fit search over each
+// renderer's four shared-shape Phong scalars (ambient/diffuse/specular/
+// shininess), not an exact algebraic match. backlight/rim/window_reflection
+// are forced off during matching since the vanilla renderer has no equivalent
+// term to match them against.
+
+struct ShadingTestScene
+{
+    libvgcode::Color color;
+    float eye_height_mult;
+    float eye_dist_mult;
+};
+
+// Three camera elevations (steep/oblique/grazing) x three bead colors
+// (saturated orange, saturated blue, near-white) so the search can't
+// overfit to one lighting angle or one color's gamut.
+inline std::vector<ShadingTestScene> shading_test_scenes()
+{
+    return {
+        { { 230, 120, 40 }, 6.0f, 3.0f },
+        { { 230, 120, 40 }, 3.0f, 7.0f },
+        { { 230, 120, 40 }, 0.6f, 9.0f },
+        { { 60, 110, 220 }, 6.0f, 3.0f },
+        { { 60, 110, 220 }, 3.0f, 7.0f },
+        { { 60, 110, 220 }, 0.6f, 9.0f },
+        { { 210, 210, 210 }, 6.0f, 3.0f },
+        { { 210, 210, 210 }, 3.0f, 7.0f },
+        { { 210, 210, 210 }, 0.6f, 9.0f },
+    };
+}
+
+inline libvgcode::GCodeInputData make_shading_test_path(const libvgcode::Color& color)
+{
+    libvgcode::GCodeInputData data = make_gentle_arc_path(12);
+    data.tools_colors = { color };
+    return data;
+}
+
+inline void frame_shading_scene(const libvgcode::GCodeInputData& path, float height_mult, float dist_mult,
+                                libvgcode::Vec3& eye, libvgcode::Vec3& center)
+{
+    const libvgcode::PathVertex& mid_v = path.vertices[path.vertices.size() / 2];
+    center = { mid_v.position[0], mid_v.position[1], extrusion_render_z(mid_v) };
+    const libvgcode::Vec3 radial = normalize({ mid_v.position[0], mid_v.position[1], 0.f });
+    const float bead = std::max(0.5f * mid_v.width, 0.5f * mid_v.height);
+    eye = {
+        center[0] + radial[0] * bead * dist_mult,
+        center[1] + radial[1] * bead * dist_mult,
+        center[2] + bead * height_mult,
+    };
+}
+
+struct ShadingCandidate
+{
+    float ambient;
+    float diffuse;
+    float specular;
+    float shininess;
+};
+
+// Current raymarch defaults ("my current ray settings") and the fast/vanilla
+// preview's faithful-port defaults, as tunable-candidate structs.
+inline ShadingCandidate raymarch_default_candidate() { return { 0.15f, 0.65f, 0.3f, 110.0f }; }
+inline ShadingCandidate fast_default_candidate() { return { 0.45f, 0.6f, 0.6f, 20.0f }; }
+
+// Aggregate mean-channel-delta across all shading_test_scenes() between a
+// raymarch render (candidate `ray` params) and a fast-preview render
+// (candidate `fast` params) of the same scene/camera.
+inline double score_shading_match(const ShadingCandidate& ray, const ShadingCandidate& fast,
+                                  int width = 320, int height = 240)
+{
+    double total = 0.0;
+    for (const ShadingTestScene& scene : shading_test_scenes()) {
+        const libvgcode::GCodeInputData path = make_shading_test_path(scene.color);
+        libvgcode::Vec3 eye{};
+        libvgcode::Vec3 center{};
+        frame_shading_scene(path, scene.eye_height_mult, scene.eye_dist_mult, eye, center);
+
+        RenderOptions ray_opts;
+        ray_opts.width = width;
+        ray_opts.height = height;
+        ray_opts.ambient = ray.ambient;
+        ray_opts.diffuse = ray.diffuse;
+        ray_opts.specular = ray.specular;
+        ray_opts.shininess = ray.shininess;
+        ray_opts.backlight = 0.f;
+        ray_opts.rim = 0.f;
+        ray_opts.window_reflection = false;
+
+        RenderOptions fast_opts = ray_opts;
+        fast_opts.fast_preview = true;
+        fast_opts.fast_ambient = fast.ambient;
+        fast_opts.fast_diffuse = fast.diffuse;
+        fast_opts.fast_specular = fast.specular;
+        fast_opts.fast_shininess = fast.shininess;
+
+        const std::vector<uint8_t> ray_img = render_preview_rgba(path, eye, center, ray_opts);
+        const std::vector<uint8_t> fast_img = render_preview_rgba(path, eye, center, fast_opts);
+        total += compare_rgba(ray_img, fast_img).mean_channel_delta;
+    }
+    return total;
+}
+
+// Coordinate descent over the 4 ShadingCandidate scalars: cheap and
+// sufficient here since each scoring call is itself an 18-render aggregate
+// (9 scenes x 2 renderers) and a full grid over 4 dimensions would be
+// prohibitively slow.
+inline ShadingCandidate coordinate_descent_shading(
+    const std::function<double(const ShadingCandidate&)>& score_fn,
+    ShadingCandidate start, const ShadingCandidate& lo, const ShadingCandidate& hi,
+    int steps_per_param, int passes, double* out_best_score = nullptr)
+{
+    float ShadingCandidate::* fields[4] = {
+        &ShadingCandidate::ambient, &ShadingCandidate::diffuse,
+        &ShadingCandidate::specular, &ShadingCandidate::shininess
+    };
+    const float lo_v[4] = { lo.ambient, lo.diffuse, lo.specular, lo.shininess };
+    const float hi_v[4] = { hi.ambient, hi.diffuse, hi.specular, hi.shininess };
+
+    ShadingCandidate best = start;
+    double best_score = score_fn(best);
+    for (int pass = 0; pass < passes; ++pass) {
+        for (int p = 0; p < 4; ++p) {
+            for (int s = 0; s < steps_per_param; ++s) {
+                const float t = steps_per_param == 1 ? 0.f : static_cast<float>(s) / static_cast<float>(steps_per_param - 1);
+                ShadingCandidate cand = best;
+                cand.*fields[p] = lo_v[p] + t * (hi_v[p] - lo_v[p]);
+                const double sc = score_fn(cand);
+                if (sc < best_score) {
+                    best_score = sc;
+                    best = cand;
+                }
+            }
+        }
+    }
+    if (out_best_score)
+        *out_best_score = best_score;
+    return best;
+}
+
+struct ShadingMatchResult
+{
+    ShadingCandidate ray;
+    ShadingCandidate fast;
+    double baseline_score{ 0.0 };
+    double matched_score{ 0.0 };
+};
+
+// Direction A: hold the raymarch renderer at its current defaults, search the
+// fast/vanilla renderer's 4 scalars to look as close to it as possible.
+inline ShadingMatchResult match_fast_to_raymarch()
+{
+    const ShadingCandidate ray = raymarch_default_candidate();
+    const ShadingCandidate fast_start = fast_default_candidate();
+    const ShadingCandidate lo{ 0.0f, 0.0f, 0.0f, 4.0f };
+    const ShadingCandidate hi{ 0.6f, 1.2f, 0.6f, 200.0f };
+
+    ShadingMatchResult result;
+    result.ray = ray;
+    result.baseline_score = score_shading_match(ray, fast_start);
+    result.fast = coordinate_descent_shading(
+        [&](const ShadingCandidate& fast) { return score_shading_match(ray, fast); },
+        fast_start, lo, hi, 9, 2, &result.matched_score);
+    return result;
+}
+
+// Direction B: hold the fast/vanilla renderer at its faithful-port defaults,
+// search the raymarch renderer's 4 scalars to look as close to it as possible.
+inline ShadingMatchResult match_raymarch_to_fast()
+{
+    const ShadingCandidate fast = fast_default_candidate();
+    const ShadingCandidate ray_start = raymarch_default_candidate();
+    const ShadingCandidate lo{ 0.0f, 0.0f, 0.0f, 4.0f };
+    const ShadingCandidate hi{ 0.6f, 1.2f, 1.0f, 200.0f };
+
+    ShadingMatchResult result;
+    result.fast = fast;
+    result.baseline_score = score_shading_match(ray_start, fast);
+    result.ray = coordinate_descent_shading(
+        [&](const ShadingCandidate& ray) { return score_shading_match(ray, fast); },
+        ray_start, lo, hi, 9, 2, &result.matched_score);
+    return result;
+}
+
+// Dumps side-by-side comparison PNGs for one representative scene at full
+// resolution: default-vs-default (baseline mismatch), then each direction's
+// matched candidate against the other renderer's default.
+inline void dump_shading_match_scenes(const std::filesystem::path& output_dir,
+                                      const ShadingMatchResult& a_result,
+                                      const ShadingMatchResult& b_result)
+{
+    std::filesystem::create_directories(output_dir);
+    const ShadingTestScene scene = shading_test_scenes()[1]; // oblique orange
+    const libvgcode::GCodeInputData path = make_shading_test_path(scene.color);
+    libvgcode::Vec3 eye{};
+    libvgcode::Vec3 center{};
+    frame_shading_scene(path, scene.eye_height_mult, scene.eye_dist_mult, eye, center);
+
+    auto render_pair = [&](const std::filesystem::path& ray_path, const std::filesystem::path& fast_path,
+                           const ShadingCandidate& ray, const ShadingCandidate& fast) {
+        RenderOptions ray_opts;
+        ray_opts.width = 960;
+        ray_opts.height = 720;
+        ray_opts.ambient = ray.ambient;
+        ray_opts.diffuse = ray.diffuse;
+        ray_opts.specular = ray.specular;
+        ray_opts.shininess = ray.shininess;
+        ray_opts.backlight = 0.f;
+        ray_opts.rim = 0.f;
+        ray_opts.window_reflection = false;
+        render_preview_png(ray_path, path, eye, center, ray_opts);
+
+        RenderOptions fast_opts = ray_opts;
+        fast_opts.fast_preview = true;
+        fast_opts.fast_ambient = fast.ambient;
+        fast_opts.fast_diffuse = fast.diffuse;
+        fast_opts.fast_specular = fast.specular;
+        fast_opts.fast_shininess = fast.shininess;
+        render_preview_png(fast_path, path, eye, center, fast_opts);
+    };
+
+    render_pair(output_dir / "shading_baseline_ray.png", output_dir / "shading_baseline_fast.png",
+               raymarch_default_candidate(), fast_default_candidate());
+    render_pair(output_dir / "shading_a_ray.png", output_dir / "shading_a_fast_matched.png",
+               a_result.ray, a_result.fast);
+    render_pair(output_dir / "shading_b_ray_matched.png", output_dir / "shading_b_fast.png",
+               b_result.ray, b_result.fast);
 }
 
 // Tight proxy boxes are an optimization only. Their result must agree with

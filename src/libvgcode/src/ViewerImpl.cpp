@@ -816,6 +816,10 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_segments_backlight_id              = glGetUniformLocation(m_segments_shader_id, "u_backlight");
     m_uni_segments_rim_id                    = glGetUniformLocation(m_segments_shader_id, "u_rim");
     m_uni_segments_window_reflection_id      = glGetUniformLocation(m_segments_shader_id, "u_window_reflection");
+    m_uni_segments_surface_grain_id          = glGetUniformLocation(m_segments_shader_id, "u_surface_grain");
+    m_uni_segments_surface_grain_scale_id    = glGetUniformLocation(m_segments_shader_id, "u_surface_grain_scale_mm");
+    m_uni_segments_surface_grain_strength_id = glGetUniformLocation(m_segments_shader_id, "u_surface_grain_strength");
+    m_uni_segments_weld_bead_ripples_id      = glGetUniformLocation(m_segments_shader_id, "u_weld_bead_ripples");
     m_uni_segments_lod_min_bead_px_id         = glGetUniformLocation(m_segments_shader_id, "u_lod_min_bead_px");
     m_uni_segments_debug_chunk_tint_id        = glGetUniformLocation(m_segments_shader_id, "u_debug_chunk_tint");
     m_uni_segments_debug_highlight_chunk_start_id = glGetUniformLocation(m_segments_shader_id, "u_debug_highlight_chunk_start");
@@ -898,6 +902,10 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_vanilla_tube_height_width_angle_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "height_width_angle_tex");
     m_uni_vanilla_tube_color_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "color_tex");
     m_uni_vanilla_tube_segment_index_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "chunk_index_tex");
+    m_uni_vanilla_tube_fast_ambient_id = glGetUniformLocation(m_vanilla_tube_shader_id, "u_fast_ambient");
+    m_uni_vanilla_tube_fast_diffuse_id = glGetUniformLocation(m_vanilla_tube_shader_id, "u_fast_diffuse");
+    m_uni_vanilla_tube_fast_specular_id = glGetUniformLocation(m_vanilla_tube_shader_id, "u_fast_specular");
+    m_uni_vanilla_tube_fast_shininess_id = glGetUniformLocation(m_vanilla_tube_shader_id, "u_fast_shininess");
 
     glcheck();
     assert(m_uni_vanilla_tube_view_matrix_id != -1 &&
@@ -906,7 +914,11 @@ void ViewerImpl::init(const std::string& opengl_context_version)
            m_uni_vanilla_tube_positions_tex_id != -1 &&
            m_uni_vanilla_tube_height_width_angle_tex_id != -1 &&
            m_uni_vanilla_tube_color_tex_id != -1 &&
-           m_uni_vanilla_tube_segment_index_tex_id != -1);
+           m_uni_vanilla_tube_segment_index_tex_id != -1 &&
+           m_uni_vanilla_tube_fast_ambient_id != -1 &&
+           m_uni_vanilla_tube_fast_diffuse_id != -1 &&
+           m_uni_vanilla_tube_fast_specular_id != -1 &&
+           m_uni_vanilla_tube_fast_shininess_id != -1);
 
     m_uni_wf_conserv_view_matrix_id = glGetUniformLocation(m_wireframe_conservative_shader_id, "view_matrix");
     m_uni_wf_conserv_projection_matrix_id = glGetUniformLocation(m_wireframe_conservative_shader_id, "projection_matrix");
@@ -961,6 +973,9 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_options_segment_index_tex_id      = glGetUniformLocation(m_options_shader_id, "segment_index_tex");
     m_uni_options_marker_absolute_mm_id     = glGetUniformLocation(m_options_shader_id, "marker_absolute_mm");
     m_uni_options_marker_size_factor_id      = glGetUniformLocation(m_options_shader_id, "marker_size_factor");
+    m_uni_options_surface_grain_id           = glGetUniformLocation(m_options_shader_id, "u_surface_grain");
+    m_uni_options_surface_grain_scale_id     = glGetUniformLocation(m_options_shader_id, "u_surface_grain_scale_mm");
+    m_uni_options_surface_grain_strength_id  = glGetUniformLocation(m_options_shader_id, "u_surface_grain_strength");
     glcheck();
     assert(m_uni_options_view_matrix_id != -1 &&
            m_uni_options_projection_matrix_id != -1 &&
@@ -2614,6 +2629,8 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     m_settings.extrusion_render.shininess = std::clamp(m_settings.extrusion_render.shininess, 1.0f, 256.0f);
     m_settings.extrusion_render.backlight = std::clamp(m_settings.extrusion_render.backlight, 0.0f, 1.0f);
     m_settings.extrusion_render.rim       = std::clamp(m_settings.extrusion_render.rim,       0.0f, 1.0f);
+    m_settings.extrusion_render.surface_grain_scale_mm = std::clamp(m_settings.extrusion_render.surface_grain_scale_mm, 0.002f, 1.0f);
+    m_settings.extrusion_render.surface_grain_strength = std::clamp(m_settings.extrusion_render.surface_grain_strength, 0.0f, 0.05f);
     m_settings.extrusion_render.lod_min_bead_px = std::clamp(m_settings.extrusion_render.lod_min_bead_px, 0.0f, 300.0f);
     m_settings.extrusion_render.ssao_intensity = std::clamp(m_settings.extrusion_render.ssao_intensity, 0.0f, 1.0f);
     m_settings.extrusion_render.ssao_radius_mm = std::clamp(m_settings.extrusion_render.ssao_radius_mm, 0.05f, 40.0f);
@@ -2621,6 +2638,12 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     m_settings.extrusion_render.ssao_max_depth_mm = std::clamp(m_settings.extrusion_render.ssao_max_depth_mm, 0.05f, 40.0f);
     if (m_settings.extrusion_render.ssao_max_depth_mm < m_settings.extrusion_render.ssao_bias_mm + 0.01f)
         m_settings.extrusion_render.ssao_max_depth_mm = m_settings.extrusion_render.ssao_bias_mm + 0.01f;
+    m_settings.extrusion_render.ssao_groove_strength = std::clamp(m_settings.extrusion_render.ssao_groove_strength, 0.0f, 3.0f);
+    m_settings.extrusion_render.ssao_panel_radius_mm = std::clamp(m_settings.extrusion_render.ssao_panel_radius_mm, 1.0f, 40.0f);
+    m_settings.extrusion_render.ssao_panel_max_depth_mm = std::clamp(m_settings.extrusion_render.ssao_panel_max_depth_mm, 0.1f, 40.0f);
+    m_settings.extrusion_render.ssao_panel_strength = std::clamp(m_settings.extrusion_render.ssao_panel_strength, 0.0f, 3.0f);
+    m_settings.extrusion_render.ssao_blur_sharpness = std::clamp(m_settings.extrusion_render.ssao_blur_sharpness, 0.25f, 16.0f);
+    m_settings.extrusion_render.ssao_bed_contact_strength = std::clamp(m_settings.extrusion_render.ssao_bed_contact_strength, 0.0f, 3.0f);
     // Chunk list is rebuilt from CPU caches; not every frame, only when these
     // change (cap_radius_scale feeds the precomputed descriptor AABB padding).
     if (old_max_chunk != m_settings.extrusion_render.max_chunk_vertices ||
@@ -3234,6 +3257,14 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         glsafe(glUniform1f(m_uni_segments_rim_id, er.rim));
     if (m_uni_segments_window_reflection_id != -1)
         glsafe(glUniform1f(m_uni_segments_window_reflection_id, er.window_reflection ? 1.0f : 0.0f));
+    if (m_uni_segments_surface_grain_id != -1)
+        glsafe(glUniform1f(m_uni_segments_surface_grain_id, er.surface_grain ? 1.0f : 0.0f));
+    if (m_uni_segments_surface_grain_scale_id != -1)
+        glsafe(glUniform1f(m_uni_segments_surface_grain_scale_id, er.surface_grain_scale_mm));
+    if (m_uni_segments_surface_grain_strength_id != -1)
+        glsafe(glUniform1f(m_uni_segments_surface_grain_strength_id, er.surface_grain_strength));
+    if (m_uni_segments_weld_bead_ripples_id != -1)
+        glsafe(glUniform1f(m_uni_segments_weld_bead_ripples_id, er.weld_bead_ripples ? 1.0f : 0.0f));
     if (m_uni_segments_lod_min_bead_px_id != -1)
         glsafe(glUniform1f(m_uni_segments_lod_min_bead_px_id, er.lod_min_bead_px));
     if (m_uni_segments_debug_chunk_tint_id != -1)
@@ -3761,6 +3792,10 @@ void ViewerImpl::render_segments_fast_preview(const Mat4x4&, const Mat4x4&, cons
     glsafe(glUniform1i(m_uni_vanilla_tube_positions_tex_id, 0));
     glsafe(glUniform1i(m_uni_vanilla_tube_height_width_angle_tex_id, 1));
     glsafe(glUniform1i(m_uni_vanilla_tube_color_tex_id, 2));
+    glsafe(glUniform1f(m_uni_vanilla_tube_fast_ambient_id, m_settings.extrusion_render.fast_ambient));
+    glsafe(glUniform1f(m_uni_vanilla_tube_fast_diffuse_id, m_settings.extrusion_render.fast_diffuse));
+    glsafe(glUniform1f(m_uni_vanilla_tube_fast_specular_id, m_settings.extrusion_render.fast_specular));
+    glsafe(glUniform1f(m_uni_vanilla_tube_fast_shininess_id, m_settings.extrusion_render.fast_shininess));
     glsafe(glUniform1i(m_uni_vanilla_tube_segment_index_tex_id, 3));
 
     std::array<int, 4> curr_bound_texture = { 0, 0, 0, 0 };
@@ -3828,6 +3863,9 @@ void ViewerImpl::render_options(const Mat4x4& view_matrix, const Mat4x4& project
     glsafe(glUniform1i(m_uni_options_segment_index_tex_id, 3));
     glsafe(glUniform1i(m_uni_options_marker_absolute_mm_id, 1));
     glsafe(glUniform1f(m_uni_options_marker_size_factor_id, m_settings.retract_marker.size_factor));
+    glsafe(glUniform1f(m_uni_options_surface_grain_id, m_settings.extrusion_render.surface_grain ? 1.0f : 0.0f));
+    glsafe(glUniform1f(m_uni_options_surface_grain_scale_id, m_settings.extrusion_render.surface_grain_scale_mm));
+    glsafe(glUniform1f(m_uni_options_surface_grain_strength_id, m_settings.extrusion_render.surface_grain_strength));
     glsafe(glUniformMatrix4fv(m_uni_options_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
     glsafe(glUniformMatrix4fv(m_uni_options_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
 

@@ -113,16 +113,42 @@ struct ExtrusionRenderSettings
     float rim{ 0.35f };
     // Realistic View-style circular window / porthole reflection highlight
     bool  window_reflection{ true };
+    // World-space micro-bump shading for the detailed SDF preview. This is a
+    // normal-map style effect: it deliberately does not move the raymarched
+    // zero surface, depth, or silhouette. Scale is the dominant bump diameter
+    // and strength is its height in millimetres.
+    bool  surface_grain{ true };
+    float surface_grain_scale_mm{ 0.014f };
+    float surface_grain_strength{ 0.0025f };
+    // Structural weld-like ripples: the detailed SDF unions subtly yawed,
+    // overlapping pucks over the otherwise continuous deposited bead.
+    bool  weld_bead_ripples{ true };
+    // Fast/interactive preview (vanilla tube mesh) Phong terms - independent
+    // of the raymarch terms above. Tuned via a coordinate-descent search
+    // (tests/libvgcode --shading-match) to look as close as this low-poly
+    // mesh can get to the raymarch defaults' brightness/gloss; the mesh's
+    // narrower Squeeze-less silhouette and per-vertex (Gouraud) shading mean
+    // it cannot fully match regardless of these scalars.
+    float fast_ambient{ 0.45f };
+    float fast_diffuse{ 0.6f };
+    float fast_specular{ 0.6f };
+    float fast_shininess{ 20.0f };
     // Screen-space LOD: when estimated bead width in pixels is below this, use a
     // cheaper raymarch (fewer steps). 0 = disabled. Does not drop shading.
     float lod_min_bead_px{ 0.0f };
     // Screen-space ambient occlusion (preview post-process).
-    // Simple single-scale contact AO — tweak radius/bias/max_depth to taste.
+    // Two-scale AO: tight bead grooves plus broader cavity/panel shading.
     bool  ssao_enabled{ false };
-    float ssao_intensity{ 0.65f };   // darkening amount
-    float ssao_radius_mm{ 1.50f };   // sample ring in world mm
+    float ssao_intensity{ 0.65f };   // shared darkening amount
+    float ssao_radius_mm{ 1.50f };   // groove sample radius in world mm
     float ssao_bias_mm{ 0.05f };     // ignore depth diffs smaller than this (flat noise)
     float ssao_max_depth_mm{ 2.00f }; // ignore diffs larger than this (other surfaces)
+    float ssao_groove_strength{ 1.0f };
+    float ssao_panel_radius_mm{ 12.0f };
+    float ssao_panel_max_depth_mm{ 12.0f };
+    float ssao_panel_strength{ 0.75f };
+    float ssao_blur_sharpness{ 4.0f };
+    float ssao_bed_contact_strength{ 0.70f };
     // Debug: darken every second parent polyline chunk so chunk boundaries
     // (and the effect of Max chunk vertices) are visible on screen. Tight
     // proxies belonging to one parent receive the same tint.
@@ -190,8 +216,8 @@ struct FrameRenderProfile
 //
 // Option marker shape (preview) — applies to all legend markers
 // (retract, unretract, seam, tool change, etc.).
-// LayeredDrop = a broad cabochon, a smaller embedded tier, and a pointed top drop.
-// Its base is 10% wider than the preceding extrusion at the default size. Z/XY
+// LayeredDrop = a squashed main sphere with two small embedded onion beads.
+// Its widest diameter matches the preceding extrusion at the default size. Z/XY
 // scale from the local layer height and preceding line width in the options shader.
 //
 enum class ERetractMarkerStyle : uint8_t

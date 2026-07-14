@@ -1585,8 +1585,24 @@ void GCodeViewer::reset()
 //BBS: GUI refactor: add canvas width and height
 void GCodeViewer::render(int canvas_width, int canvas_height, int right_margin)
 {
+    render_extrusion_geometry(canvas_width, canvas_height);
+    render_overlay_ui(canvas_width, canvas_height, right_margin);
+}
+
+void GCodeViewer::render_extrusion_geometry(int canvas_width, int canvas_height)
+{
+    m_toolpath_ssao_depth_texture_this_frame = 0;
     glsafe(::glEnable(GL_DEPTH_TEST));
     render_shells(canvas_width, canvas_height);
+
+    {
+        static bool last_roles_empty = false;
+        const bool roles_empty = m_viewer.get_extrusion_roles().empty();
+        if (roles_empty != last_roles_empty) {
+            fprintf(stderr, "[DIAG] render_extrusion_geometry: extrusion_roles.empty() changed to %d\n", roles_empty);
+            last_roles_empty = roles_empty;
+        }
+    }
 
     if (m_viewer.get_extrusion_roles().empty())
         return;
@@ -1603,6 +1619,12 @@ void GCodeViewer::render(int canvas_width, int canvas_height, int right_margin)
         m_interactive_preview.settled_shown = false;
         render_toolpaths();
     }
+}
+
+void GCodeViewer::render_overlay_ui(int canvas_width, int canvas_height, int right_margin)
+{
+    if (m_viewer.get_extrusion_roles().empty())
+        return;
 
     float legend_height = 0.0f;
     render_legend(legend_height, canvas_width, canvas_height, right_margin);
@@ -1787,6 +1809,15 @@ void GCodeViewer::enable_moves_slider(bool enable) const
 
 void GCodeViewer::update_moves_slider(bool set_to_max)
 {
+    // Every extrusion-role/option visibility toggle in the legend calls this
+    // right after m_viewer.toggle_*_visibility(), but none of those touch
+    // camera state, view type, or ExtrusionRenderSettings -- the interactive
+    // preview's settled-cache keys (see render_interactive_toolpaths). Without
+    // this, unchecking a role while the camera is still would silently blit
+    // the pre-toggle cached frame and look like the checkbox did nothing
+    // until the next camera move.
+    ++m_toolpath_content_serial;
+
     if (m_gcode_result->moves.empty())
         return;
 
@@ -1886,6 +1917,8 @@ void GCodeViewer::update_layers_slider_mode()
 
 void GCodeViewer::set_layers_z_range(const std::array<unsigned int, 2>& layers_z_range)
 {
+    fprintf(stderr, "[DIAG] set_layers_z_range called: [%u, %u], has_data=%d\n",
+            layers_z_range[0], layers_z_range[1], has_data());
     m_viewer.set_layers_view_range(static_cast<uint32_t>(layers_z_range[0]), static_cast<uint32_t>(layers_z_range[1]));
     update_moves_slider(true);
 }
@@ -2544,7 +2577,10 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
     // paint on the synchronous SDF path even if mouse state is briefly wrong
     // during the tab switch.
     GLCanvas3D* canvas = wxGetApp().plater()->get_preview_canvas3D();
-    const bool user_dragging = canvas != nullptr && canvas->is_mouse_dragging();
+    // Covers click-drag orbit/pan, a burst of scroll-wheel zoom ticks, and a
+    // connected 3D mouse (SpaceMouse) currently supplying motion -- all three
+    // can arrive as many rapid camera changes in a row, same as a drag.
+    const bool user_dragging = canvas != nullptr && canvas->is_camera_navigating();
     const bool allow_fast_preview = user_dragging && ip.settled_shown && ip.has_camera;
     const auto camera_matches = [&](const std::array<float, 32>& other) {
         for (size_t i = 0; i < cam.size(); ++i) {
@@ -2585,6 +2621,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         glsafe(::glBlitFramebuffer(0, 0, ip.width, ip.height, 0, 0, canvas_width, canvas_height,
                                    GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
         glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
+        m_toolpath_ssao_depth_texture_this_frame = ip.depth_texture;
     };
     const auto capture_main_to_settled = [&]() {
         ensure_settled_fbo();
@@ -2647,7 +2684,20 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
     for (size_t i = 0; !camera_moved && i < cam.size(); ++i)
         camera_moved = std::abs(cam[i] - ip.camera[i]) > 1.0e-5f;
     ip.has_camera = true;
-    if (camera_moved)
+
+    // wxWidgets reports the same "dragging" mouse state for an actual camera
+    // drag and for dragging a slider/gizmo drawn over this same canvas (the
+    // layer/moves range slider included) -- there is no separate widget
+    // window to tell them apart at this level. So a slider drag also lands
+    // here with camera_moved == false; without this check the steady-state
+    // blit below would keep re-showing the pre-drag cached frame and the
+    // slider would appear to do nothing until the mouse button is released.
+    const libvgcode::Interval visible_range = m_viewer.get_view_visible_range();
+    const libvgcode::EViewType view_type = m_viewer.get_view_type();
+    const bool content_changed = ip.settled_visible_range != visible_range ||
+        ip.settled_view_type != view_type ||
+        ip.settled_content_serial != m_toolpath_content_serial;
+    if (camera_moved || content_changed)
         ip.settled_shown = false;
 
     GLsync fence = static_cast<GLsync>(ip.fence);
@@ -2665,7 +2715,17 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
     if (fence != nullptr) {
         const GLenum wait_result = ::glClientWaitSync(fence, 0, 0);
         if (wait_result == GL_ALREADY_SIGNALED || wait_result == GL_CONDITION_SATISFIED) {
-            bool stale = ip.pending_content_serial != m_toolpath_content_serial;
+            // Still actively navigating (drag held, or a recent wheel/3D-mouse
+            // burst) even though this exact frame's camera matrices happen to
+            // match the in-flight render's target -- a momentary zero-delta
+            // frame between two distinct mouse-move events is common at high
+            // repaint rates and, without this check, briefly flickered a
+            // raytraced frame mid-drag before reverting to the fast mesh.
+            // Only ever present once navigation has genuinely stopped, so the
+            // fast mesh stays up the whole time the camera is actively being
+            // driven (Blender-style "grainy preview until you let go").
+            bool stale = (canvas != nullptr && canvas->is_camera_navigating()) ||
+                ip.pending_content_serial != m_toolpath_content_serial;
             for (size_t i = 0; !stale && i < cam.size(); ++i)
                 stale = std::abs(cam[i] - ip.pending_camera[i]) > 1.0e-5f;
             if (!stale) {
@@ -2687,7 +2747,21 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
     if (!presented_full_frame)
         render_toolpaths_fast_preview();
 
-    if (fence == nullptr && (camera_moved || !ip.settled_shown)) {
+    // A raymarch submission, once issued, cannot be cancelled -- but more
+    // importantly, its commands land in the SAME GPU command queue as this
+    // frame's cheap fast-preview mesh. Even though its result is never shown
+    // while navigating, the GPU still has to grind through it before it can
+    // get to the *next* frame's cheap draw, since a single GL context
+    // executes queued work in submission order. Repeatedly kicking off a new
+    // background attempt throughout a drag (even throttled to one at a time)
+    // keeps that queue backed up with expensive work on every heavy scene,
+    // which is exactly what was tanking framerate under load -- "abandoning"
+    // only the *presentation* wasn't enough. So: never submit any full-quality
+    // work at all while still actively navigating. Only once navigation has
+    // genuinely stopped does the single, real attempt get queued, keeping a
+    // drag exactly as cheap as the fast mesh alone, no matter the scene.
+    const bool navigating = canvas != nullptr && canvas->is_camera_navigating();
+    if (fence == nullptr && !navigating && (camera_moved || !ip.settled_shown)) {
         // Nothing in flight: (re)start the background full-quality render
         // for the current camera. On a move this discards no extra work --
         // the previous attempt, if any, was already consumed above.
@@ -2726,7 +2800,10 @@ void GCodeViewer::render_tight_proxy_debug()
     const libvgcode::ExtrusionRenderSettings& settings = m_viewer.get_extrusion_render_settings();
     const auto clear_chunk_highlight = [&]() {
         debug.source_edge_id = size_t(-1);
+        debug.edge_id = size_t(-1);
+        debug.edge_end_id = size_t(-1);
         debug.has_chunk = false;
+        debug.model.reset();
         m_viewer.set_debug_highlighted_chunk(size_t(-1));
     };
     if (!debug.enabled || !settings.tight_proxy) {
@@ -4019,8 +4096,19 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         rm.size_factor = marker_size;
 
         imgui.disabled_begin(!er.tight_proxy);
-        ImGui::Checkbox("Inspect proxy and parent chunk under mouse", &m_tight_proxy_debug.enabled);
+        const bool proxy_debug_changed = ImGui::Checkbox("Inspect proxy and parent chunk under mouse", &m_tight_proxy_debug.enabled);
         imgui.disabled_end();
+        if (proxy_debug_changed && !m_tight_proxy_debug.enabled) {
+            // This line model is drawn after the SDF pass. Clear it immediately
+            // when the inspector is switched off, rather than waiting for a
+            // mouse move to replace the already-presented cyan proxy box.
+            m_tight_proxy_debug.source_edge_id = size_t(-1);
+            m_tight_proxy_debug.edge_id = size_t(-1);
+            m_tight_proxy_debug.edge_end_id = size_t(-1);
+            m_tight_proxy_debug.has_chunk = false;
+            m_tight_proxy_debug.model.reset();
+            m_viewer.set_debug_highlighted_chunk(size_t(-1));
+        }
         if (!er.tight_proxy)
             ImGuiWrapper::text("Enable Tight proxy to inspect edge boxes and parent SDF chunks.");
         if (m_tight_proxy_debug.enabled && m_tight_proxy_debug.edge_id != size_t(-1)) {
@@ -4082,7 +4170,37 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 changed = true;
             er.ssao_max_depth_mm = ssao_max_depth_mm;
 
-            ImGuiWrapper::text("bias = ignore flat noise; max depth = nook depth cut-off");
+            float ssao_groove_strength = er.ssao_groove_strength;
+            if (imgui.slider_float("AO groove strength", &ssao_groove_strength, 0.0f, 3.0f, "%.2f"))
+                changed = true;
+            er.ssao_groove_strength = ssao_groove_strength;
+
+            float ssao_panel_radius_mm = er.ssao_panel_radius_mm;
+            if (imgui.slider_float("AO panel radius (mm)", &ssao_panel_radius_mm, 1.0f, 30.0f, "%.1f"))
+                changed = true;
+            er.ssao_panel_radius_mm = ssao_panel_radius_mm;
+
+            float ssao_panel_max_depth_mm = er.ssao_panel_max_depth_mm;
+            if (imgui.slider_float("AO panel depth (mm)", &ssao_panel_max_depth_mm, 0.5f, 30.0f, "%.1f"))
+                changed = true;
+            er.ssao_panel_max_depth_mm = ssao_panel_max_depth_mm;
+
+            float ssao_panel_strength = er.ssao_panel_strength;
+            if (imgui.slider_float("AO panel strength", &ssao_panel_strength, 0.0f, 3.0f, "%.2f"))
+                changed = true;
+            er.ssao_panel_strength = ssao_panel_strength;
+
+            float ssao_blur_sharpness = er.ssao_blur_sharpness;
+            if (imgui.slider_float("AO edge sharpness", &ssao_blur_sharpness, 0.25f, 16.0f, "%.2f"))
+                changed = true;
+            er.ssao_blur_sharpness = ssao_blur_sharpness;
+
+            float ssao_bed_contact_strength = er.ssao_bed_contact_strength;
+            if (imgui.slider_float("AO bed contact", &ssao_bed_contact_strength, 0.0f, 3.0f, "%.2f"))
+                changed = true;
+            er.ssao_bed_contact_strength = ssao_bed_contact_strength;
+
+            ImGuiWrapper::text("Groove = adjacent beads; panel = larger cavities. Higher edge sharpness blurs less across depth edges.");
         }
 
         // Top-level (not nested under Chunking): toggles apply after the toolpath
@@ -4110,7 +4228,22 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             er.debug_wireframe_bounding || er.debug_wireframe_vanilla)
             ImGuiWrapper::text("Wireframes draw on top (no depth). Hide SDF to see conserv/vanilla inside the bead.");
 
-        if (ImGui::TreeNode(into_u8(_u8L("Shading")).c_str())) {
+        // Member-backed disclosure (not ImGui::TreeNode): Preview re-renders on
+        // the mouse event and again on the dirty follow-up; TreeNode's stored
+        // open bit toggles on both and the section never stays open.
+        auto legend_disclosure = [](const char* id, bool& open, const char* label) {
+            ImGui::PushID(id);
+            // One Selectable row (not ArrowButton+Selectable): a single click must
+            // not toggle twice via two items.
+            const char* arrow = open ? "v  " : ">  ";
+            if (ImGui::Selectable((std::string(arrow) + label).c_str()))
+                open = !open;
+            ImGui::PopID();
+            return open;
+        };
+
+        if (legend_disclosure("shading", m_legend_shading_open, into_u8(_u8L("Shading")).c_str())) {
+            ImGui::Indent(window_padding);
             float ambient = er.ambient;
             if (imgui.slider_float(into_u8(_u8L("Ambient")).c_str(), &ambient, 0.0f, 1.0f, "%.2f"))
                 changed = true;
@@ -4146,10 +4279,15 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 changed = true;
             er.window_reflection = window_reflection;
 
-            ImGui::TreePop();
+            bool weld_bead_ripples = er.weld_bead_ripples;
+            if (imgui.checkbox(_u8L("Weld bead ripples"), weld_bead_ripples))
+                changed = true;
+            er.weld_bead_ripples = weld_bead_ripples;
+            ImGui::Unindent(window_padding);
         }
 
-        if (ImGui::TreeNode(into_u8(_u8L("Chunking (debug)")).c_str())) {
+        if (legend_disclosure("chunking_debug", m_legend_chunking_open, into_u8(_u8L("Chunking (debug)")).c_str())) {
+            ImGui::Indent(window_padding);
             int max_chunk_vertices = er.max_chunk_vertices;
             if (ImGui::SliderInt(into_u8(_u8L("Max chunk vertices")).c_str(), &max_chunk_vertices, 1, 24))
                 changed = true;
@@ -4179,8 +4317,7 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             if (imgui.checkbox(_u8L("Fast mesh preview while moving"), fast_preview_while_moving))
                 changed = true;
             er.fast_preview_while_moving = fast_preview_while_moving;
-
-            ImGui::TreePop();
+            ImGui::Unindent(window_padding);
         }
 
         ImGui::PopItemWidth();
@@ -4198,6 +4335,12 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 s.ssao_radius_mm = 0.0f;
                 s.ssao_bias_mm = 0.0f;
                 s.ssao_max_depth_mm = 0.0f;
+                s.ssao_groove_strength = 0.0f;
+                s.ssao_panel_radius_mm = 0.0f;
+                s.ssao_panel_max_depth_mm = 0.0f;
+                s.ssao_panel_strength = 0.0f;
+                s.ssao_blur_sharpness = 0.0f;
+                s.ssao_bed_contact_strength = 0.0f;
                 return s;
             };
             const auto old_sdf = sdf_key(old_er);
@@ -4213,7 +4356,7 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         }
         if (retract_changed)
             m_viewer.set_retract_marker_settings(rm);
-        if (changed || retract_changed) {
+        if (changed || retract_changed || proxy_debug_changed) {
             // Always dirty the Preview canvas. Relying only on ImGui's extra-frame
             // flag can lose the follow-up paint (FPS throttle clears it before
             // refresh), leaving the checkbox checked over a stale toolpath blit.

@@ -611,6 +611,13 @@ private:
 
     int m_imgui_undo_redo_hovered_pos{ -1 };
     int m_mouse_wheel{ 0 };
+    // Recency window for scroll-wheel zoom and 3D-mouse (SpaceMouse) camera
+    // navigation, so the toolpath interactive-preview fast path (see
+    // GCodeViewer::render_interactive_toolpaths) can treat a burst of wheel
+    // ticks or a held 3D-mouse motion the same as a click-drag, instead of
+    // paying a full synchronous raymarch on every single tick.
+    std::chrono::steady_clock::time_point m_last_wheel_zoom_time{};
+    bool m_mouse3d_controller_active{ false };
     int m_selected_extruder;
 
     Labels m_labels;
@@ -729,7 +736,13 @@ public:
     std::array<unsigned int, 2> m_fxaa_texture_size{ 0, 0 };
     unsigned int m_ssao_color_texture_id{ 0 };
     unsigned int m_ssao_depth_texture_id{ 0 };
+    // Toolpath AO is generated into this texture before a depth-aware composite
+    // pass. Keeping it separate lets the blur filter AO, never filament colour.
+    unsigned int m_ssao_ao_texture_id{ 0 };
+    unsigned int m_ssao_framebuffer_id{ 0 };
     std::array<unsigned int, 2> m_ssao_texture_size{ { 0, 0 } };
+    // Shared bed-plate triangle mesh for stencil masks (SSAO + plate shadows).
+    // Cached — rebuilding/uploading every frame made toolpath SSAO feel like a hang.
     GLModel m_plate_shadow_mask;
     std::string m_plate_shadow_mask_key;
 public:
@@ -1111,6 +1124,15 @@ public:
 
     void set_mouse_as_dragging() { m_mouse.dragging = true; }
     bool is_mouse_dragging() const { return m_mouse.dragging; }
+    // True while the camera is actively being navigated by any input method:
+    // click-drag, a recent burst of scroll-wheel zoom ticks, or a connected
+    // 3D mouse currently supplying motion. See m_last_wheel_zoom_time.
+    // Excludes dragging an ImGui widget (layer/moves slider, legend controls)
+    // drawn over the same canvas -- wxWidgets reports the same m_mouse.dragging
+    // state for those, but they change WHICH geometry is visible rather than
+    // the viewpoint, so the cheap fast-preview mesh is not a valid substitute
+    // and would just show stale/wrong content for the slider's new position.
+    bool is_camera_navigating() const;
 
     double get_size_proportional_to_max_bed_size(double factor) const;
 
@@ -1250,7 +1272,9 @@ private:
     void _render_fps_overlay(int fps) const;
     void _render_fxaa_pass(unsigned int width, unsigned int height);
     void _render_ssao_pass(unsigned int width, unsigned int height);
-    void _render_toolpath_ssao_pass(unsigned int width, unsigned int height);
+    void _render_toolpath_ssao_pass(unsigned int width, unsigned int height, unsigned int depth_texture_id = 0);
+    // Ensure m_plate_shadow_mask matches the current build volume; draw it for stencil.
+    void _render_plate_stencil_mask(GLShaderProgram& shader, const Transform3d& view_matrix);
     void _render_background();
     void _render_bed(const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom, bool show_axes);
     void _render_cast_shadows_on_plate(const Transform3d& view_matrix, const Transform3d& projection_matrix);

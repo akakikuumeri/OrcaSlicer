@@ -209,6 +209,10 @@ public:
     bool want_keyboard() const;
     bool want_text_input() const;
     bool want_any_input() const;
+    // True only while some widget has actually captured input (e.g. a slider
+    // handle is being dragged) -- unlike want_mouse(), does NOT go true just
+    // because the cursor is hovering an ImGui panel's screen region.
+    bool is_any_item_active() const;
 
     // Optional inputs are used for set up value inside of an optional, with default value
     // 

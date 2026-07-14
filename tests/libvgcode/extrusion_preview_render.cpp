@@ -27,6 +27,8 @@ int main(int argc, char* argv[])
         std::filesystem::path fast_preview_fast_out = "extrusion_preview_fast_preview_fast.png";
         bool inner_core_depth_diff = false;
         std::filesystem::path inner_core_depth_diff_dir = ".";
+        bool shading_match = false;
+        std::filesystem::path shading_match_dir = "shading-match-scenes";
         bool tight_proxy_equivalence = false;
         bool chunk_debug_inspector = false;
         bool collinear_render_coalescing = false;
@@ -73,6 +75,11 @@ int main(int argc, char* argv[])
                 inner_core_depth_diff = true;
                 if (i + 1 < argc && argv[i + 1][0] != '-')
                     inner_core_depth_diff_dir = argv[++i];
+            }
+            else if (arg == "--shading-match") {
+                shading_match = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-')
+                    shading_match_dir = argv[++i];
             }
             else if (arg == "--tight-proxy-equivalence")
                 tight_proxy_equivalence = true;
@@ -170,6 +177,24 @@ int main(int argc, char* argv[])
         }
         if (inner_core_depth_diff) {
             extrusion_preview::dump_inner_core_depth_diff(inner_core_depth_diff_dir);
+            return 0;
+        }
+        if (shading_match) {
+            std::cout << "Searching: fast/vanilla preview -> current raymarch settings...\n";
+            const extrusion_preview::ShadingMatchResult a = extrusion_preview::match_fast_to_raymarch();
+            std::cout << "  baseline mean delta: " << a.baseline_score << ", matched mean delta: " << a.matched_score << '\n';
+            std::cout << "  candidate fast_ambient=" << a.fast.ambient << " fast_diffuse=" << a.fast.diffuse
+                      << " fast_specular=" << a.fast.specular << " fast_shininess=" << a.fast.shininess << '\n';
+
+            std::cout << "Searching: raymarch settings -> fast/vanilla preview...\n";
+            const extrusion_preview::ShadingMatchResult b = extrusion_preview::match_raymarch_to_fast();
+            std::cout << "  baseline mean delta: " << b.baseline_score << ", matched mean delta: " << b.matched_score << '\n';
+            std::cout << "  candidate ambient=" << b.ray.ambient << " diffuse=" << b.ray.diffuse
+                      << " specular=" << b.ray.specular << " shininess=" << b.ray.shininess
+                      << " (backlight/rim/window_reflection forced off for this match)\n";
+
+            extrusion_preview::dump_shading_match_scenes(shading_match_dir, a, b);
+            std::cout << "Wrote comparison scenes to " << shading_match_dir << '\n';
             return 0;
         }
         if (tight_proxy_equivalence) {
