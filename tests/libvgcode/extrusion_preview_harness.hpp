@@ -579,6 +579,7 @@ struct RenderOptions
     float backlight          = 0.35f;
     float rim                = 0.35f;
     bool  window_reflection  = true;
+    bool  surface_grain      = true;
     // Fast/vanilla-preview Phong terms, independent of the raymarch ones
     // above. Mirrors the shipped ExtrusionRenderSettings defaults (see Types.hpp).
     float fast_ambient       = 0.45f;
@@ -620,6 +621,7 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.backlight          = opts.backlight;
     er.rim                = opts.rim;
     er.window_reflection  = opts.window_reflection;
+    er.surface_grain      = opts.surface_grain;
     er.fast_ambient       = opts.fast_ambient;
     er.fast_diffuse       = opts.fast_diffuse;
     er.fast_specular      = opts.fast_specular;
@@ -1954,6 +1956,28 @@ inline void render_zigzag_closeup_preview(const std::filesystem::path& output_pa
     // Force a chunk boundary at every bend.
     opts.max_chunk_vertices = 4;
     opts.cross_section      = libvgcode::EExtrusionCrossSection::Squeeze;
+    render_preview_png(output_path, path, eye, center, opts);
+}
+
+// One long G1, framed close enough to expose the structural weld-puck union
+// without the micro-grain normal map competing with it.
+inline void render_weld_bead_closeup_preview(const std::filesystem::path& output_path,
+                                             int width = 1280,
+                                             int height = 960)
+{
+    libvgcode::GCodeInputData path;
+    path.vertices = {
+        extrude_vertex({ -8.f, 0.f, 0.f }),
+        extrude_vertex({  8.f, 0.f, 0.f }),
+    };
+    RenderOptions opts;
+    opts.width = width;
+    opts.height = height;
+    opts.px_per_mm = 600.f;
+    opts.cross_section = libvgcode::EExtrusionCrossSection::Squeeze;
+    opts.surface_grain = false;
+    const libvgcode::Vec3 center = { 0.f, 0.f, 0.05f };
+    const libvgcode::Vec3 eye = { 0.7f, -1.45f, 1.15f };
     render_preview_png(output_path, path, eye, center, opts);
 }
 

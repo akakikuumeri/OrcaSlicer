@@ -22,6 +22,8 @@ int main(int argc, char* argv[])
         bool profile_extreme_inner_core_depth_guard = true;
         bool retract_marker_scene = false;
         std::filesystem::path retract_marker_out = "extrusion_preview_retract_marker.png";
+        bool weld_bead_scene = false;
+        std::filesystem::path weld_bead_out = "extrusion_preview_weld_bead_close.png";
         bool fast_preview_scene = false;
         std::filesystem::path fast_preview_full_out = "extrusion_preview_fast_preview_full.png";
         std::filesystem::path fast_preview_fast_out = "extrusion_preview_fast_preview_fast.png";
@@ -63,6 +65,11 @@ int main(int argc, char* argv[])
                 retract_marker_scene = true;
                 if (i + 1 < argc && argv[i + 1][0] != '-')
                     retract_marker_out = argv[++i];
+            }
+            else if (arg == "--weld-bead-scene") {
+                weld_bead_scene = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-')
+                    weld_bead_out = argv[++i];
             }
             else if (arg == "--fast-preview-scene") {
                 fast_preview_scene = true;
@@ -145,7 +152,7 @@ int main(int argc, char* argv[])
             else if (arg == "--out-lod" && i + 1 < argc)
                 out_lod = argv[++i];
             else if (arg == "--help" || arg == "-h") {
-                std::cout << "Usage: extrusion_preview_render [--benchy-scenes [output-dir]] [--benchy-individual-edge-sdf [output-dir]] [--benchy-skinny-chunk-sdf [output-dir]] [--retract-marker-scene [output]] [--fast-preview-scene [full-output] [fast-output]] [--tight-proxy-equivalence] [--chunk-debug-inspector] [--collinear-render-coalescing] [--inner-core-depth-equivalence] [--gcode-bench path]"
+                std::cout << "Usage: extrusion_preview_render [--benchy-scenes [output-dir]] [--benchy-individual-edge-sdf [output-dir]] [--benchy-skinny-chunk-sdf [output-dir]] [--retract-marker-scene [output]] [--weld-bead-scene [output]] [--fast-preview-scene [full-output] [fast-output]] [--tight-proxy-equivalence] [--chunk-debug-inspector] [--collinear-render-coalescing] [--inner-core-depth-equivalence] [--gcode-bench path]"
                              " [--gcode-bench-tight-proxy] [--gcode-bench-max-chunk-vertices n]"
                              " [--gcode-bench-individual-edge-sdf]"
                              " [--gcode-bench-skinny-chunk-sdf]"
@@ -168,6 +175,11 @@ int main(int argc, char* argv[])
             extrusion_preview::verify_retract_marker_visibility();
             extrusion_preview::render_retract_marker_preview(retract_marker_out);
             std::cout << "Wrote " << retract_marker_out << '\n';
+            return 0;
+        }
+        if (weld_bead_scene) {
+            extrusion_preview::render_weld_bead_closeup_preview(weld_bead_out);
+            std::cout << "Wrote " << weld_bead_out << '\n';
             return 0;
         }
         if (fast_preview_scene) {

@@ -120,9 +120,10 @@ struct ExtrusionRenderSettings
     bool  surface_grain{ true };
     float surface_grain_scale_mm{ 0.014f };
     float surface_grain_strength{ 0.0025f };
-    // Structural weld-like ripples: the detailed SDF unions subtly yawed,
-    // overlapping pucks over the otherwise continuous deposited bead.
-    bool  weld_bead_ripples{ true };
+    // Experimental and intentionally disabled: replacing the bead with a row
+    // of overlapping SDF pucks is costly. Keep bead geometry continuous; a
+    // future shading pass should model this aesthetic as displacement/bump.
+    bool  weld_bead_ripples{ false };
     // Fast/interactive preview (vanilla tube mesh) Phong terms - independent
     // of the raymarch terms above. Tuned via a coordinate-descent search
     // (tests/libvgcode --shading-match) to look as close as this low-poly

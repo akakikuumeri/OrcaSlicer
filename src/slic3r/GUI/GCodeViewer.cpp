@@ -4279,10 +4279,6 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 changed = true;
             er.window_reflection = window_reflection;
 
-            bool weld_bead_ripples = er.weld_bead_ripples;
-            if (imgui.checkbox(_u8L("Weld bead ripples"), weld_bead_ripples))
-                changed = true;
-            er.weld_bead_ripples = weld_bead_ripples;
             ImGui::Unindent(window_padding);
         }
 
@@ -4297,6 +4293,13 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             if (imgui.checkbox(_u8L("Darken every 2nd chunk"), debug_chunk_tint))
                 changed = true;
             er.debug_chunk_tint = debug_chunk_tint;
+
+            bool weld_bead_ripples = er.weld_bead_ripples;
+            if (imgui.checkbox(_u8L("Experimental: welded puck geometry (slow)"), weld_bead_ripples))
+                changed = true;
+            er.weld_bead_ripples = weld_bead_ripples;
+            if (er.weld_bead_ripples)
+                ImGuiWrapper::text("Temporary SDF geometry prototype; use a future displacement/bump pass for the weld aesthetic.");
 
             imgui.disabled_begin(!er.tight_proxy);
             bool individual_edge_sdf = er.individual_edge_sdf;
