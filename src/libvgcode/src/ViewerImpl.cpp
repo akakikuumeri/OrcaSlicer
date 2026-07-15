@@ -901,7 +901,7 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_vanilla_tube_positions_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "position_tex");
     m_uni_vanilla_tube_height_width_angle_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "height_width_angle_tex");
     m_uni_vanilla_tube_color_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "color_tex");
-    m_uni_vanilla_tube_segment_index_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "chunk_index_tex");
+    m_uni_vanilla_tube_segment_index_tex_id = glGetUniformLocation(m_vanilla_tube_shader_id, "segment_index_tex");
     m_uni_vanilla_tube_fast_ambient_id = glGetUniformLocation(m_vanilla_tube_shader_id, "u_fast_ambient");
     m_uni_vanilla_tube_fast_diffuse_id = glGetUniformLocation(m_vanilla_tube_shader_id, "u_fast_diffuse");
     m_uni_vanilla_tube_fast_specular_id = glGetUniformLocation(m_vanilla_tube_shader_id, "u_fast_specular");
@@ -1109,6 +1109,7 @@ void ViewerImpl::reset()
     m_texture_data.reset();
 #else
     m_enabled_segments_count = 0;
+    m_vanilla_segments_count = 0;
     m_enabled_options_count = 0;
 
     m_settings_used_for_ranges = std::nullopt;
@@ -1132,6 +1133,8 @@ void ViewerImpl::reset()
     m_inner_core_depth_snapshot_h = 0;
     delete_textures(m_enabled_segments_tex_id);
     delete_buffers(m_enabled_segments_buf_id);
+    delete_textures(m_vanilla_segments_tex_id);
+    delete_buffers(m_vanilla_segments_buf_id);
     delete_textures(m_colors_tex_id);
     delete_buffers(m_colors_buf_id);
     delete_textures(m_color_order_tex_id);
@@ -1651,6 +1654,12 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
         glsafe(glGenTextures(1, &m_enabled_segments_tex_id));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_enabled_segments_tex_id));
 
+        // Exact stock-libvgcode edge list used by the interactive tube mesh.
+        glsafe(glGenBuffers(1, &m_vanilla_segments_buf_id));
+        glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_vanilla_segments_buf_id));
+        glsafe(glGenTextures(1, &m_vanilla_segments_tex_id));
+        glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_vanilla_segments_tex_id));
+
         // create (but do not fill) chunk descriptor buffer (data is set in update_enabled_entities())
         glsafe(glGenBuffers(1, &m_chunk_desc_buf_id));
         glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_chunk_desc_buf_id));
@@ -1973,6 +1982,16 @@ void ViewerImpl::update_enabled_entities()
         edge_starts.push_back({ static_cast<uint32_t>(i) });
     }
 
+#ifndef ENABLE_OPENGL_ES
+    // Preserve the pre-coalescing list verbatim. SDF chunking may merge
+    // collinear moves or bridge duplicate vertices; the stock raster preview
+    // did neither and consumed precisely this one-index-per-edge stream.
+    std::vector<uint32_t> vanilla_segments;
+    vanilla_segments.reserve(edge_starts.size());
+    for (const EdgeStart& edge : edge_starts)
+        vanilla_segments.push_back(edge.idx);
+#endif
+
     // Use a coalesced render edge only when its entire original G-code run is
     // visible. During intra-layer playback a partially revealed run keeps its
     // original edges, so the timeline remains exact instead of showing future
@@ -2246,9 +2265,11 @@ void ViewerImpl::update_enabled_entities()
     m_tight_proxy_count = tight_proxies.size();
 
     m_enabled_segments_count = enabled_chunks.size();
+    m_vanilla_segments_count = vanilla_segments.size();
     m_enabled_options_count  = enabled_options.size();
 
     m_enabled_segments_tex_size = enabled_chunks.size() * sizeof(UVec4);
+    m_vanilla_segments_tex_size = vanilla_segments.size() * sizeof(uint32_t);
     m_enabled_options_tex_size  = enabled_options.size() * sizeof(uint32_t);
 
     assert(m_enabled_segments_buf_id > 0);
@@ -2257,6 +2278,11 @@ void ViewerImpl::update_enabled_entities()
         glsafe(glBufferData(GL_TEXTURE_BUFFER, enabled_chunks.size() * sizeof(UVec4), enabled_chunks.data(), GL_STATIC_DRAW));
     else
         glsafe(glBufferData(GL_TEXTURE_BUFFER, 0, nullptr, GL_STATIC_DRAW));
+
+    assert(m_vanilla_segments_buf_id > 0);
+    glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_vanilla_segments_buf_id));
+    glsafe(glBufferData(GL_TEXTURE_BUFFER, vanilla_segments.size() * sizeof(uint32_t),
+                        vanilla_segments.empty() ? nullptr : vanilla_segments.data(), GL_STATIC_DRAW));
 
     assert(m_enabled_options_buf_id > 0);
     glsafe(glBindBuffer(GL_TEXTURE_BUFFER, m_enabled_options_buf_id));
@@ -2633,6 +2659,10 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     m_settings.extrusion_render.surface_grain_strength = std::clamp(m_settings.extrusion_render.surface_grain_strength, 0.0f, 0.05f);
     m_settings.extrusion_render.lod_min_bead_px = std::clamp(m_settings.extrusion_render.lod_min_bead_px, 0.0f, 300.0f);
     m_settings.extrusion_render.ssao_intensity = std::clamp(m_settings.extrusion_render.ssao_intensity, 0.0f, 1.0f);
+    m_settings.extrusion_render.fast_preview_debounce_ms = std::clamp(
+        m_settings.extrusion_render.fast_preview_debounce_ms, 0.0f, 1000.0f);
+    m_settings.extrusion_render.fast_preview_fade_ms = std::clamp(
+        m_settings.extrusion_render.fast_preview_fade_ms, 0.0f, 1000.0f);
     m_settings.extrusion_render.ssao_radius_mm = std::clamp(m_settings.extrusion_render.ssao_radius_mm, 0.05f, 40.0f);
     m_settings.extrusion_render.ssao_bias_mm = std::clamp(m_settings.extrusion_render.ssao_bias_mm, 0.0f, 2.0f);
     m_settings.extrusion_render.ssao_max_depth_mm = std::clamp(m_settings.extrusion_render.ssao_max_depth_mm, 0.05f, 40.0f);
@@ -2992,6 +3022,7 @@ size_t ViewerImpl::get_used_gpu_memory() const
     ret += m_colors_tex_size;
     ret += m_color_order_tex_size;
     ret += m_enabled_segments_tex_size;
+    ret += m_vanilla_segments_tex_size;
     ret += m_enabled_options_tex_size;
     ret += m_chunk_desc_tex_size;
 #endif // ENABLE_OPENGL_ES
@@ -3767,9 +3798,7 @@ void ViewerImpl::render_segments_fast_preview(const Mat4x4&, const Mat4x4&, cons
 #endif
 {
 #ifndef ENABLE_OPENGL_ES
-    // The tight-proxy stream enumerates one entry per physical G-code edge,
-    // which is exactly what the vanilla tube (one prism per edge) needs.
-    if (m_vanilla_tube_shader_id == 0 || m_tight_proxy_count == 0)
+    if (m_vanilla_tube_shader_id == 0 || m_vanilla_segments_count == 0)
         return;
 
     int curr_active_texture = 0;
@@ -3814,11 +3843,11 @@ void ViewerImpl::render_segments_fast_preview(const Mat4x4&, const Mat4x4&, cons
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_colors_tex_id));
     glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32F, m_colors_buf_id));
     glsafe(glActiveTexture(GL_TEXTURE3));
-    glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_tight_proxy_tex_id));
-    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, m_tight_proxy_buf_id));
+    glsafe(glBindTexture(GL_TEXTURE_BUFFER, m_vanilla_segments_tex_id));
+    glsafe(glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, m_vanilla_segments_buf_id));
 
     glsafe(glEnable(GL_DEPTH_TEST));
-    m_segment_template.render_vanilla_tube(m_tight_proxy_count);
+    m_segment_template.render_vanilla_tube(m_vanilla_segments_count);
     if (!curr_depth_test)
         glsafe(glDisable(GL_DEPTH_TEST));
     if (curr_cull_face)

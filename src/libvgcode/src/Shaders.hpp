@@ -406,10 +406,8 @@ static const char* ProxyWireframe_Fragment_Shader =
 // from before this session's raymarch work (commit 6bb197c1^). It is what
 // stock/vanilla OrcaSlicer draws for its toolpath preview. Cheap enough to
 // redraw every frame while the camera is moving; see
-// ViewerImpl::render_segments_fast_preview. Only the per-instance lookup
-// (reading the tight-proxy edge stream instead of a dedicated segment index
-// buffer, and this codebase's combined cap-bits+bias packing of hwa.w) is
-// adapted -- the expansion/lighting math below is otherwise unchanged.
+// ViewerImpl::render_segments_fast_preview. It consumes the same dedicated
+// one-index-per-visible-edge stream as the original renderer.
 static const char* VanillaTube_Vertex_Shader =
 "#version 150\n"
 "#define POINTY_CAPS\n"
@@ -428,7 +426,7 @@ static const char* VanillaTube_Vertex_Shader =
 "uniform samplerBuffer position_tex;\n"
 "uniform samplerBuffer height_width_angle_tex;\n"
 "uniform samplerBuffer color_tex;\n"
-"uniform usamplerBuffer chunk_index_tex;\n"
+"uniform usamplerBuffer segment_index_tex;\n"
 "uniform float u_fast_ambient;\n"
 "uniform float u_fast_diffuse;\n"
 "uniform float u_fast_specular;\n"
@@ -450,10 +448,7 @@ static const char* VanillaTube_Vertex_Shader =
 "  return u_fast_ambient + top_diffuse + front_diffuse + top_specular;\n"
 "}\n"
 "void main() {\n"
-"  uvec4 proxy = texelFetch(chunk_index_tex, gl_InstanceID);\n"
-"  if ((proxy.a & 0x80000000u) == 0u) { gl_Position = vec4(2.0); color = vec3(0.0); return; }\n"
-"  int id_a = int(proxy.b >> 6u);\n"
-"  int color_idx = int((proxy.a & 0x3fffffffu) >> 1u);\n"
+"  int id_a = int(texelFetch(segment_index_tex, gl_InstanceID).r);\n"
 "  int id_b = id_a + 1;\n"
 "  vec3 pos_a = texelFetch(position_tex, id_a).xyz;\n"
 "  vec3 pos_b = texelFetch(position_tex, id_b).xyz;\n"
@@ -536,7 +531,7 @@ static const char* VanillaTube_Vertex_Shader =
 "  vec3 eye_position = (view_matrix * vec4(pos, 1.0)).xyz;\n"
 "  eye_position.z += bias;\n"
 "  vec3 eye_normal = (view_matrix * vec4(normalize(pos - endpoint_pos), 0.0)).xyz;\n"
-"  vec3 color_base = decode_color(texelFetch(color_tex, color_idx).r);\n"
+"  vec3 color_base = decode_color(texelFetch(color_tex, id).r);\n"
 "  color = color_base * lighting(eye_position, eye_normal);\n"
 "  gl_Position = projection_matrix * vec4(eye_position, 1.0);\n"
 "}\n";
@@ -894,9 +889,16 @@ static const char* Segments_Fragment_Shader =
 "  vec3 diff = TINT_HIGHLIGHT * ndl1 + TINT_HIGHLIGHT * (ndl2 * 0.55) + TINT_BACKLIGHT * (ndl3 * u_backlight);\n"
 "  vec3 H = normalize(L1 + V);\n"
 "  float spec = pow(clamp(dot(eye_normal, H), 0.0, 1.0), max(u_shininess, 1.0));\n"
+"  // Pixel-footprint specular AA: once a bead's narrow white stripe becomes\n"
+"  // sub-pixel, broaden it into a low-frequency sheen so averaging does not\n"
+"  // turn the distant wall highlight muddy orange.\n"
+"  float bead_px = max(2.0 * v_min_half * u_px_per_mm, 1e-4);\n"
+"  float distant_sheen = 1.0 - smoothstep(4.0, 9.0, bead_px);\n"
+"  float broad_spec = pow(clamp(dot(eye_normal, H), 0.0, 1.0), max(3.0, u_shininess * 0.12));\n"
 "  float rim = pow(1.0 - clamp(dot(eye_normal, V), 0.0, 1.0), 3.0) * u_rim;\n"
 "  vec3 lit = base_color * (u_ambient + u_diffuse * diff) + base_color * TINT_RIM * rim;\n"
 "  lit += TINT_HIGHLIGHT * u_specular * spec;\n"
+"  lit += TINT_HIGHLIGHT * u_specular * broad_spec * distant_sheen * 0.42;\n"
 "  if (u_window_reflection > 0.5)\n"
 "    lit += compute_window_reflection(eye_normal, V);\n"
 "  return lit;\n"

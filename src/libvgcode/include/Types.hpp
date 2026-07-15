@@ -113,6 +113,10 @@ struct ExtrusionRenderSettings
     float rim{ 0.35f };
     // Realistic View-style circular window / porthole reflection highlight
     bool  window_reflection{ true };
+    // Optional, short-range screen-space reflections on near-horizontal
+    // toolpath faces. Kept separate from the analytical window highlight.
+    bool  screen_space_reflection{ false };
+    float screen_space_reflection_strength{ 0.22f };
     // World-space micro-bump shading for the detailed SDF preview. This is a
     // normal-map style effect: it deliberately does not move the raymarched
     // zero surface, depth, or silhouette. Scale is the dominant bump diameter
@@ -171,6 +175,13 @@ struct ExtrusionRenderSettings
     // raymarched frame in the background as soon as the GPU is free and the
     // camera has stopped moving.
     bool  fast_preview_while_moving{ true };
+    // Delay after the latest camera/content change before a detailed frame is
+    // submitted. A non-zero delay keeps a short navigation pause from putting
+    // an expensive, non-cancellable GL job in front of the next fast frame.
+    float fast_preview_debounce_ms{ 120.0f };
+    // Cross-fade duration from the stock raster tube to a completed detailed
+    // frame. Zero swaps immediately.
+    float fast_preview_fade_ms{ 90.0f };
     // Desktop only: populate a cheap old-preview-style inner diamond depth
     // map, then use it to reject fully hidden detailed-bead proxy fragments.
     // The diamonds are deliberately shrunken inside the SDF bead, so this

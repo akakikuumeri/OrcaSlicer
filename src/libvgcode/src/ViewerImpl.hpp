@@ -633,6 +633,13 @@ private:
     unsigned int m_enabled_segments_buf_id{ 0 };
     unsigned int m_enabled_segments_tex_id{ 0 };
     size_t m_enabled_segments_count{ 0 };
+    // Exact pre-raymarch segment stream: one uint32 edge-start index per
+    // visible physical move. The interactive preview deliberately keeps this
+    // separate from the SDF chunk/tight-proxy streams so its geometry and
+    // joins match stock libvgcode.
+    unsigned int m_vanilla_segments_buf_id{ 0 };
+    unsigned int m_vanilla_segments_tex_id{ 0 };
+    size_t m_vanilla_segments_count{ 0 };
     //
     // OpenGL buffers to store per-chunk descriptors (AABB, pruning radius,
     // span-clip planes) precomputed on the CPU in update_enabled_entities —
@@ -687,6 +694,7 @@ private:
     size_t m_colors_tex_size{ 0 };
     size_t m_color_order_tex_size{ 0 };
     size_t m_enabled_segments_tex_size{ 0 };
+    size_t m_vanilla_segments_tex_size{ 0 };
     size_t m_enabled_options_tex_size{ 0 };
     size_t m_chunk_desc_tex_size{ 0 };
     size_t m_tight_proxy_tex_size{ 0 };

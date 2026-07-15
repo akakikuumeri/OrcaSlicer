@@ -11,6 +11,10 @@ uniform float z_far;
 uniform int is_ortho;
 uniform int composite_bed_contact;
 uniform float blur_sharpness;
+uniform float reflection_strength;
+uniform mat4 inverse_view_projection_matrix;
+uniform mat4 view_projection_matrix;
+uniform vec3 camera_position;
 
 in vec2 tex_coord;
 out vec4 frag_color;
@@ -21,6 +25,42 @@ float linearize_depth(float depth)
     if (is_ortho != 0) return mix(z_near, z_far, depth);
     float z = depth * 2.0 - 1.0;
     return (2.0 * z_near * z_far) / (z_near + z_far - z * (z_far - z_near));
+}
+
+vec3 world_position(vec2 uv, float depth)
+{
+    vec4 h = inverse_view_projection_matrix * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+    return h.xyz / max(h.w, 1e-6);
+}
+
+// Short, deliberately dark SSR ray. It is a visual cue for nearby upright
+// walls reflected in broad top faces, not a physical mirror.
+float top_face_reflection(vec2 uv, float depth)
+{
+    if (reflection_strength <= 0.0 || depth >= 0.9999) return 0.0;
+    vec3 p = world_position(uv, depth);
+    vec3 dx = dFdx(p), dy = dFdy(p);
+    vec3 n = normalize(cross(dx, dy));
+    if (n.z < 0.0) n = -n;
+    float top = smoothstep(0.55, 0.92, n.z);
+    if (top <= 0.0) return 0.0;
+    // Continue the camera ray after its mirror bounce. On a horizontal top
+    // face this points back/up toward the upright wall seen in reflection.
+    vec3 reflected_ray = reflect(normalize(p - camera_position), n);
+    for (int i = 1; i <= 6; ++i) {
+        vec3 q = p + reflected_ray * (float(i) * 0.75);
+        vec4 clip = view_projection_matrix * vec4(q, 1.0);
+        if (clip.w <= 1e-5) continue;
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 hit_uv = ndc.xy * 0.5 + 0.5;
+        if (any(lessThan(hit_uv, vec2(0.01))) || any(greaterThan(hit_uv, vec2(0.99)))) continue;
+        float scene_depth = texture(depth_texture, hit_uv).r;
+        if (scene_depth < ndc.z * 0.5 + 0.5 - 0.001) {
+            float dark = 1.0 - dot(texture(color_texture, hit_uv).rgb, vec3(0.2126, 0.7152, 0.0722));
+            return top * clamp(dark * reflection_strength, 0.0, 0.35) * (1.0 - float(i - 1) / 6.0);
+        }
+    }
+    return 0.0;
 }
 
 void main()
@@ -42,5 +82,7 @@ void main()
     }
     vec2 ao = sum / weight_sum;
     float factor = composite_bed_contact != 0 ? clamp(ao.g, 0.55, 1.0) : clamp(ao.r, 0.42, 1.0);
+    if (composite_bed_contact == 0)
+        factor *= 1.0 - top_face_reflection(tex_coord, texture(depth_texture, tex_coord).r);
     frag_color = vec4(base * factor, 1.0);
 }

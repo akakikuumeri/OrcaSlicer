@@ -15,6 +15,7 @@
 #include <libvgcode/include/Types.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <float.h>
 #include <set>
@@ -266,11 +267,25 @@ mutable bool m_no_render_path { false };
         // Stored as void* so this header does not need a GL types include.
         void* fence{ nullptr };
         bool has_camera{ false };
-        std::array<float, 32> camera{};       // camera as of the previous call
+        std::array<float, 32> camera{};       // latest camera observed by the scheduler
+        std::array<float, 32> settled_camera{}; // camera stored in the settled FBO
         std::array<float, 32> pending_camera{}; // camera the in-flight render targets
         // Content serial the in-flight background render was started with.
         // Presenting must refuse a fence if the serial moved (e.g. debug toggle).
         size_t pending_content_serial{ 0 };
+        libvgcode::Interval pending_visible_range{ size_t(-1), size_t(-1) };
+        libvgcode::EViewType pending_view_type{ libvgcode::EViewType::FeatureType };
+        libvgcode::ExtrusionRenderSettings pending_settings{};
+        bool pending_stale{ false };
+        bool has_settled_frame{ false };
+        bool fading{ false };
+        std::chrono::steady_clock::time_point last_change{};
+        std::chrono::steady_clock::time_point fade_started{};
+        bool has_observed_content{ false };
+        libvgcode::Interval observed_visible_range{ size_t(-1), size_t(-1) };
+        libvgcode::EViewType observed_view_type{ libvgcode::EViewType::FeatureType };
+        libvgcode::ExtrusionRenderSettings observed_settings{};
+        size_t observed_content_serial{ 0 };
         // True once a full-quality frame has been shown for the camera in
         // `camera` with no movement since. Cleared as soon as the camera
         // moves; prevents re-triggering a redundant background render every
@@ -287,6 +302,9 @@ mutable bool m_no_render_path { false };
     // When a cached full-quality frame is presented, SSAO must sample this
     // FBO depth texture instead of the window depth left by the fast frame.
     unsigned int m_toolpath_ssao_depth_texture_this_frame{ 0 };
+    // Fast and cross-fade frames intentionally skip the expensive full-screen
+    // SSAO/reflection pass; it resumes once the detailed frame is settled.
+    bool m_toolpath_fast_frame_this_frame{ false };
     // Bumped when toolpath pixels change for reasons other than the camera
     // (settings, reload). Forces the idle blit cache to rebuild.
     size_t m_toolpath_content_serial{ 0 };
@@ -405,6 +423,7 @@ public:
 
     libvgcode::EViewType get_view_type() const { return m_viewer.get_view_type(); }
     const libvgcode::ExtrusionRenderSettings& get_extrusion_render_settings() const { return m_viewer.get_extrusion_render_settings(); }
+    bool should_render_toolpath_post_process() const { return !m_toolpath_fast_frame_this_frame; }
 
     void set_layers_z_range(const std::array<unsigned int, 2>& layers_z_range);
 

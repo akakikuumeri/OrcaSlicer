@@ -2087,7 +2087,7 @@ void GLCanvas3D::render(bool only_init)
         // The SSAO pass snapshots the framebuffer that received this frame's
         // toolpaths, including the low-cost mesh used while navigating. It
         // therefore stays enabled across full, cached, and fast-preview modes.
-        if (_is_toolpath_ssao_enabled())
+        if (_is_toolpath_ssao_enabled() && m_gcode_viewer.should_render_toolpath_post_process())
             _render_toolpath_ssao_pass(static_cast<unsigned int>(cnv_size.get_width()), static_cast<unsigned int>(cnv_size.get_height()),
                                        m_gcode_viewer.get_toolpath_ssao_depth_texture_this_frame());
         m_gcode_viewer.render_overlay_ui(cnv_size.get_width(), cnv_size.get_height(), gcode_right_margin);
@@ -7624,7 +7624,8 @@ bool GLCanvas3D::_is_toolpath_ssao_enabled() const
         return false;
     if (!m_gcode_viewer.has_data())
         return false;
-    return m_gcode_viewer.get_extrusion_render_settings().ssao_enabled;
+    const auto& er = m_gcode_viewer.get_extrusion_render_settings();
+    return er.ssao_enabled || er.screen_space_reflection;
 }
 
 void GLCanvas3D::_render_plate_stencil_mask(GLShaderProgram& shader, const Transform3d& view_matrix)
@@ -7976,7 +7977,7 @@ void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int hei
 
     const Camera& camera = wxGetApp().plater()->get_camera();
     const auto& er = m_gcode_viewer.get_extrusion_render_settings();
-    const float ao_intensity = er.ssao_intensity;
+    const float ao_intensity = er.ssao_enabled ? er.ssao_intensity : 0.0f;
     const float ao_radius_mm = er.ssao_radius_mm;
     const float ao_bias_mm = er.ssao_bias_mm;
     const float ao_max_depth_mm = er.ssao_max_depth_mm;
@@ -8043,6 +8044,10 @@ void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int hei
     blur_shader->set_uniform("is_ortho", camera.get_type() == Camera::EType::Ortho ? 1 : 0);
     blur_shader->set_uniform("composite_bed_contact", 0);
     blur_shader->set_uniform("blur_sharpness", er.ssao_blur_sharpness);
+    blur_shader->set_uniform("reflection_strength", er.screen_space_reflection ? er.screen_space_reflection_strength : 0.0f);
+    blur_shader->set_uniform("inverse_view_projection_matrix", (camera.get_projection_matrix() * camera.get_view_matrix()).inverse());
+    blur_shader->set_uniform("view_projection_matrix", camera.get_projection_matrix() * camera.get_view_matrix());
+    blur_shader->set_uniform("camera_position", Vec3f(camera.get_position().cast<float>()));
 
     glsafe(::glActiveTexture(GL_TEXTURE0));
     glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
