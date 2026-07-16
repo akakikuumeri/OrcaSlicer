@@ -120,6 +120,12 @@ inline libvgcode::Mat4x4 perspective(float fovy_rad, float aspect, float z_near,
     return m;
 }
 
+inline float perspective_near_px_per_mm(float fovy_rad, float aspect, float z_near, int width)
+{
+    const float near_width = 2.f * z_near * std::tan(0.5f * fovy_rad) * aspect;
+    return near_width > 1e-6f ? static_cast<float>(width) / near_width : 0.f;
+}
+
 inline libvgcode::Mat4x4 orthographic(float half_w, float half_h, float z_near, float z_far)
 {
     libvgcode::Mat4x4 m{};
@@ -570,6 +576,8 @@ struct RenderOptions
     // Renders via Viewer::render_fast_preview (unshaded-mesh interactive
     // stand-in) instead of the normal SDF raymarch. Desktop only.
     bool  fast_preview       = false;
+    bool  fast_preview_decimated_sdf = false;
+    int   fast_preview_layer_stride = 10;
     // Raymarch Phong terms (see ExtrusionRenderSettings). Defaults mirror the
     // struct defaults ("current ray settings") so existing scenes are unaffected.
     float ambient            = 0.15f;
@@ -626,6 +634,8 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.fast_diffuse       = opts.fast_diffuse;
     er.fast_specular      = opts.fast_specular;
     er.fast_shininess     = opts.fast_shininess;
+    er.fast_preview_decimated_sdf = opts.fast_preview_decimated_sdf;
+    er.fast_preview_layer_stride = opts.fast_preview_layer_stride;
     viewer.set_extrusion_render_settings(er);
     if (viewer.get_extrusion_render_settings().inner_core_depth_guard != opts.inner_core_depth_guard)
         throw std::runtime_error("inner-core depth guard setting was not retained by Viewer");
@@ -668,7 +678,9 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_tex, 0);
 
-    const bool use_ssao = opts.ssao_enabled;
+    // The GUI post-pass belongs only to the raymarched SDF image. The fast
+    // diamond preview has no matching settled depth and must remain untouched.
+    const bool use_ssao = opts.ssao_enabled && !opts.fast_preview;
     if (use_ssao) {
         glGenTextures(1, &depth_tex);
         glBindTexture(GL_TEXTURE_2D, depth_tex);
@@ -717,7 +729,7 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
             if (opts.ortho)
                 px_per_mm = static_cast<float>(height) / (2.f * opts.ortho_half_h);
             else
-                px_per_mm = static_cast<float>(height) / std::max(span, 1.f);
+                px_per_mm = perspective_near_px_per_mm(libvgcode::PI * 0.12f, aspect, z_near, width);
         }
         glGenTextures(1, &ssao_tex);
         glBindTexture(GL_TEXTURE_2D, ssao_tex);
@@ -793,9 +805,9 @@ inline void render_retract_marker_preview(const std::filesystem::path& output_pa
 
 // Renders the same gentle-arc scene and camera twice, once through the
 // normal SDF raymarch and once through Viewer::render_fast_preview, so the
-// two PNGs can be eyeballed side by side. SSAO is enabled in both paths to
-// exercise the current-frame depth source of the fast preview as well. There
-// is no pixel-equivalence assertion here -- the fast preview is a deliberately
+// two PNGs can be eyeballed side by side. SSAO is applied only to the SDF
+// image; the fast preview is deliberately unshaded and has no matching depth.
+// There is no pixel-equivalence assertion here -- the fast preview is a deliberately
 // cheaper approximation, not expected to match exactly.
 inline void render_fast_preview_scene(const std::filesystem::path& full_output_path,
                                       const std::filesystem::path& fast_output_path,
@@ -2584,10 +2596,19 @@ inline void render_benchy_scene_set(const std::filesystem::path& gcode_path,
         scene.center[2] + camera_distance * scene.diagonal * std::sin(elevation),
     };
     opts.ortho = false;
-    opts.px_per_mm = static_cast<float>(opts.height) / scene.diagonal;
+    // Perspective SSAO needs the camera near-plane pixel scale. A whole-model
+    // px/mm value collapses the depth-aware radius to one pixel at this view.
+    opts.px_per_mm = perspective_near_px_per_mm(libvgcode::PI * 0.12f,
+                                                 static_cast<float>(opts.width) / opts.height,
+                                                 0.05f, opts.width);
     opts.visible_layer_first = 0;
     opts.visible_layer_count = 0;
     render_preview_png(output_dir / "benchy_isometric_all_layers.png", path, whole_eye, scene.center, opts);
+
+    RenderOptions decimated = opts;
+    decimated.fast_preview_decimated_sdf = true;
+    decimated.fast_preview_layer_stride = 10;
+    render_preview_png(output_dir / "benchy_isometric_decimated_sdf.png", path, whole_eye, scene.center, decimated);
 
     const char* mode_name = individual_edge_sdf ? "individual-edge SDF" :
         (skinny_chunk_sdf ? "skinny-chunk SDF" : "parent-chunk SDF");

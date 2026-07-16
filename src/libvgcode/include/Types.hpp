@@ -153,7 +153,10 @@ struct ExtrusionRenderSettings
     float ssao_panel_max_depth_mm{ 12.0f };
     float ssao_panel_strength{ 0.75f };
     float ssao_blur_sharpness{ 4.0f };
-    float ssao_bed_contact_strength{ 0.70f };
+    // Disabled until the preview has a reliable plate-only mask. Retaining the
+    // field preserves the renderer settings ABI and makes old saved values
+    // harmless.
+    float ssao_bed_contact_strength{ 0.0f };
     // Debug: darken every second parent polyline chunk so chunk boundaries
     // (and the effect of Max chunk vertices) are visible on screen. Tight
     // proxies belonging to one parent receive the same tint.
@@ -175,6 +178,10 @@ struct ExtrusionRenderSettings
     // raymarched frame in the background as soon as the GPU is free and the
     // camera has stopped moving.
     bool  fast_preview_while_moving{ true };
+    // Optional alternative to the vanilla mesh preview: raymarch only every
+    // Nth visible layer while navigating, then refine to the full SDF frame.
+    bool  fast_preview_decimated_sdf{ false };
+    int   fast_preview_layer_stride{ 10 };
     // Delay after the latest camera/content change before a detailed frame is
     // submitted. A non-zero delay keeps a short navigation pause from putting
     // an expensive, non-cancellable GL job in front of the next fast frame.

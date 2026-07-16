@@ -452,6 +452,7 @@ private:
     // Cheap unshaded-mesh preview of the toolpaths (see libvgcode
     // Viewer::render_fast_preview): no SDF raymarch, safe to call every frame.
     void render_toolpaths_fast_preview();
+    void render_toolpaths_decimated_sdf_preview();
     void render_interactive_toolpaths(int canvas_width, int canvas_height);
     void render_tight_proxy_debug();
     void render_shells(int canvas_width, int canvas_height);

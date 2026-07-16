@@ -34,6 +34,9 @@ void main()
         sum+=texture2D(ao_texture,uv).rg*weight; weight_sum+=weight;
     }
     vec2 ao=sum/weight_sum;
-    float factor=composite_bed_contact != 0 ? clamp(ao.g,.55,1.0) : clamp(ao.r,.42,1.0);
+    // The red filament and green bed-contact factors share one fullscreen
+    // composite. Drawing them in separate opaque passes makes the bed pass
+    // overwrite the filament AO everywhere outside the plate.
+    float factor=clamp(ao.r,.42,1.0)*clamp(ao.g,.55,1.0);
     gl_FragColor=vec4(base*factor,1.0);
 }

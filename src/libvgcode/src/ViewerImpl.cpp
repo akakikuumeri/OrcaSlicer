@@ -1950,6 +1950,14 @@ void ViewerImpl::update_enabled_entities()
     for (size_t i = range[0]; i < range[1]; ++i) {
         const PathVertex& v = m_vertices[i];
 
+        // The interactive decimated-SDF mode deliberately keeps only a
+        // regular layer sample. It is temporary; the scheduler restores this
+        // flag before launching the settled full-SDF render.
+        const auto& preview = m_settings.extrusion_render;
+        if (preview.fast_preview_decimated_sdf && preview.fast_preview_layer_stride > 1 &&
+            (static_cast<size_t>(v.layer_id) % static_cast<size_t>(preview.fast_preview_layer_stride)) != 0)
+            continue;
+
         if (!m_valid_lines_bitset[i] && !v.is_option())
             continue;
         if (v.is_travel()) {
@@ -2489,7 +2497,13 @@ void ViewerImpl::render_fast_preview(const Mat4x4& view_matrix, const Mat4x4& pr
 
     const Mat4x4 inv_view_matrix = inverse(view_matrix);
     const Vec3 camera_position = { inv_view_matrix[12], inv_view_matrix[13], inv_view_matrix[14] };
-    render_segments_fast_preview(view_matrix, projection_matrix, camera_position);
+    // A few configurations (notably skinny/chunk-debug modes) intentionally
+    // do not produce a vanilla edge stream. Fall back to the settled SDF
+    // renderer instead of presenting a blank or stale fast-preview buffer.
+    if (m_vanilla_tube_shader_id == 0 || (m_tight_proxy_count == 0 && m_vanilla_segments_count == 0))
+        render_segments(view_matrix, projection_matrix, camera_position);
+    else
+        render_segments_fast_preview(view_matrix, projection_matrix, camera_position);
     render_options(view_matrix, projection_matrix);
 #else
     (void)view_matrix;
@@ -2663,6 +2677,8 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
         m_settings.extrusion_render.fast_preview_debounce_ms, 0.0f, 1000.0f);
     m_settings.extrusion_render.fast_preview_fade_ms = std::clamp(
         m_settings.extrusion_render.fast_preview_fade_ms, 0.0f, 1000.0f);
+    m_settings.extrusion_render.fast_preview_layer_stride = std::clamp(
+        m_settings.extrusion_render.fast_preview_layer_stride, 2, 100);
     m_settings.extrusion_render.ssao_radius_mm = std::clamp(m_settings.extrusion_render.ssao_radius_mm, 0.05f, 40.0f);
     m_settings.extrusion_render.ssao_bias_mm = std::clamp(m_settings.extrusion_render.ssao_bias_mm, 0.0f, 2.0f);
     m_settings.extrusion_render.ssao_max_depth_mm = std::clamp(m_settings.extrusion_render.ssao_max_depth_mm, 0.05f, 40.0f);
@@ -2673,7 +2689,10 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     m_settings.extrusion_render.ssao_panel_max_depth_mm = std::clamp(m_settings.extrusion_render.ssao_panel_max_depth_mm, 0.1f, 40.0f);
     m_settings.extrusion_render.ssao_panel_strength = std::clamp(m_settings.extrusion_render.ssao_panel_strength, 0.0f, 3.0f);
     m_settings.extrusion_render.ssao_blur_sharpness = std::clamp(m_settings.extrusion_render.ssao_blur_sharpness, 0.25f, 16.0f);
-    m_settings.extrusion_render.ssao_bed_contact_strength = std::clamp(m_settings.extrusion_render.ssao_bed_contact_strength, 0.0f, 3.0f);
+    // A screen-space contact channel cannot yet distinguish the bed from all
+    // low-Z preview geometry. Force legacy saved values off until it has an
+    // explicit plate mask.
+    m_settings.extrusion_render.ssao_bed_contact_strength = 0.0f;
     // Chunk list is rebuilt from CPU caches; not every frame, only when these
     // change (cap_radius_scale feeds the precomputed descriptor AABB padding).
     if (old_max_chunk != m_settings.extrusion_render.max_chunk_vertices ||
@@ -3798,6 +3817,9 @@ void ViewerImpl::render_segments_fast_preview(const Mat4x4&, const Mat4x4&, cons
 #endif
 {
 #ifndef ENABLE_OPENGL_ES
+    // Fast preview intentionally uses the complete vanilla edge stream. The
+    // tight-proxy stream is an SDF optimization and is sparse by design; using
+    // it here drops most visible lines (roughly 1-in-10 on dense scenes).
     if (m_vanilla_tube_shader_id == 0 || m_vanilla_segments_count == 0)
         return;
 

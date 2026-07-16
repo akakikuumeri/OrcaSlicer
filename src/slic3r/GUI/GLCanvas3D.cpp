@@ -2058,6 +2058,21 @@ void GLCanvas3D::render(bool only_init)
 
     /* view3D render*/
     int hover_id = (m_hover_plate_idxs.size() > 0)?m_hover_plate_idxs.front():-1;
+    if (m_canvas_type == ECanvasType::CanvasPreview) {
+        static bool last_preview_suppressed = false;
+        static bool last_preview_active = false;
+        if (!m_render_preview) {
+            if (!last_preview_suppressed)
+                BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] Preview branch suppressed: m_render_preview=false";
+            last_preview_suppressed = true;
+            last_preview_active = false;
+        } else {
+            if (!last_preview_active)
+                BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] Preview branch active: m_render_preview=true";
+            last_preview_active = true;
+            last_preview_suppressed = false;
+        }
+    }
     if (m_canvas_type == ECanvasType::CanvasView3D) {
         if (!no_partplate)
             _render_bed(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), m_show_world_axes);
@@ -2084,12 +2099,26 @@ void GLCanvas3D::render(bool only_init)
         // UI used leftover 3D depth under panels → flickering dark veils on screen.
         const int gcode_right_margin = SLIDER_RIGHT_MARGIN * GCODE_VIEWER_SLIDER_SCALE;
         m_gcode_viewer.render_extrusion_geometry(cnv_size.get_width(), cnv_size.get_height());
-        // The SSAO pass snapshots the framebuffer that received this frame's
-        // toolpaths, including the low-cost mesh used while navigating. It
-        // therefore stays enabled across full, cached, and fast-preview modes.
-        if (_is_toolpath_ssao_enabled() && m_gcode_viewer.should_render_toolpath_post_process())
+        const bool toolpath_ssao_enabled = _is_toolpath_ssao_enabled();
+        const bool render_toolpath_post_process = m_gcode_viewer.should_render_toolpath_post_process();
+        const unsigned int toolpath_ssao_depth = m_gcode_viewer.get_toolpath_ssao_depth_texture_this_frame();
+        static bool last_toolpath_ssao_enabled = false;
+        static bool last_render_toolpath_post_process = false;
+        static unsigned int last_toolpath_ssao_depth = 0;
+        if (toolpath_ssao_enabled != last_toolpath_ssao_enabled ||
+            render_toolpath_post_process != last_render_toolpath_post_process ||
+            toolpath_ssao_depth != last_toolpath_ssao_depth) {
+            BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] SSAO gate: enabled=" << toolpath_ssao_enabled
+                                    << " post_process=" << render_toolpath_post_process
+                                    << " depth_texture=" << toolpath_ssao_depth
+                                    << " has_gcode=" << m_gcode_viewer.has_data();
+            last_toolpath_ssao_enabled = toolpath_ssao_enabled;
+            last_render_toolpath_post_process = render_toolpath_post_process;
+            last_toolpath_ssao_depth = toolpath_ssao_depth;
+        }
+        if (toolpath_ssao_enabled && render_toolpath_post_process)
             _render_toolpath_ssao_pass(static_cast<unsigned int>(cnv_size.get_width()), static_cast<unsigned int>(cnv_size.get_height()),
-                                       m_gcode_viewer.get_toolpath_ssao_depth_texture_this_frame());
+                                       toolpath_ssao_depth);
         m_gcode_viewer.render_overlay_ui(cnv_size.get_width(), cnv_size.get_height(), gcode_right_margin);
 
         // Apply this frame's layer/moves slider drag now that render_overlay_ui()
@@ -7625,7 +7654,7 @@ bool GLCanvas3D::_is_toolpath_ssao_enabled() const
     if (!m_gcode_viewer.has_data())
         return false;
     const auto& er = m_gcode_viewer.get_extrusion_render_settings();
-    return er.ssao_enabled || er.screen_space_reflection;
+    return er.ssao_enabled;
 }
 
 void GLCanvas3D::_render_plate_stencil_mask(GLShaderProgram& shader, const Transform3d& view_matrix)
@@ -7904,13 +7933,23 @@ void GLCanvas3D::_render_ssao_pass(unsigned int width, unsigned int height)
 
 void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int height, unsigned int depth_texture_id)
 {
-    if (width == 0 || height == 0)
+    static unsigned int trace_pass_calls = 0;
+    const bool trace_pass = trace_pass_calls++ < 8;
+    if (trace_pass)
+        BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] SSAO pass begin: size=" << width << "x" << height
+                                << " input_depth_texture=" << depth_texture_id;
+    if (width == 0 || height == 0) {
+        BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] SSAO pass skipped: zero-sized viewport";
         return;
+    }
 
     GLShaderProgram* shader = wxGetApp().get_shader("toolpath_ssao");
     GLShaderProgram* blur_shader = wxGetApp().get_shader("toolpath_ssao_blur");
-    if (shader == nullptr || blur_shader == nullptr)
+    if (shader == nullptr || blur_shader == nullptr) {
+        BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] SSAO pass skipped: shader=" << (shader != nullptr)
+                                << " blur_shader=" << (blur_shader != nullptr);
         return;
+    }
 
     if (m_ssao_color_texture_id == 0) {
         glsafe(::glGenTextures(1, &m_ssao_color_texture_id));
@@ -7949,16 +7988,8 @@ void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int hei
         m_ssao_texture_size = { { width, height } };
     }
 
-    // Grab the scene via glCopyTexSubImage2D (like _render_ssao_pass):
-    // glBlitFramebuffer with GL_DEPTH_BUFFER_BIT requires identical depth
-    // formats and fails against the window's packed depth-stencil buffer.
-    //
-    // glCopyTexSubImage2D reads GL_READ_FRAMEBUFFER, not the target currently
-    // being drawn. The interactive preview temporarily uses its own FBO for a
-    // settled raymarched frame, so an old read binding could otherwise pair the
-    // fast mesh's colour with stale depth from that frame. Explicitly snapshot
-    // the current draw target so colour and depth always describe the same
-    // full, cached, or fast-preview image.
+    // Snapshot the colour and the matching settled SDF depth. Never pair a
+    // fast-preview colour buffer with an older SDF depth texture.
     GLint draw_fbo = 0;
     GLint read_fbo = 0;
     glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
@@ -7977,16 +8008,11 @@ void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int hei
 
     const Camera& camera = wxGetApp().plater()->get_camera();
     const auto& er = m_gcode_viewer.get_extrusion_render_settings();
-    const float ao_intensity = er.ssao_enabled ? er.ssao_intensity : 0.0f;
-    const float ao_radius_mm = er.ssao_radius_mm;
-    const float ao_bias_mm = er.ssao_bias_mm;
-    const float ao_max_depth_mm = er.ssao_max_depth_mm;
-
-    // Generate the micro-groove and broader horizon AO before compositing. The
-    // following pass owns the window stencil, so the plate remains untouched.
     glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_ssao_framebuffer_id));
     glsafe(::glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_ssao_ao_texture_id, 0));
     if (::glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] SSAO pass skipped: incomplete framebuffer status="
+                                << ::glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
         glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
         return;
     }
@@ -8000,15 +8026,15 @@ void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int hei
     shader->set_uniform("inv_tex_size", Vec2f(1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height)));
     shader->set_uniform("z_near", camera.get_near_z());
     shader->set_uniform("z_far", camera.get_far_z());
-    shader->set_uniform("ao_intensity", ao_intensity);
-    shader->set_uniform("ao_radius_mm", ao_radius_mm);
-    shader->set_uniform("ao_bias_mm", ao_bias_mm);
-    shader->set_uniform("ao_max_depth_mm", ao_max_depth_mm);
+    shader->set_uniform("ao_intensity", er.ssao_intensity);
+    shader->set_uniform("ao_radius_mm", er.ssao_radius_mm);
+    shader->set_uniform("ao_bias_mm", er.ssao_bias_mm);
+    shader->set_uniform("ao_max_depth_mm", er.ssao_max_depth_mm);
     shader->set_uniform("groove_strength", er.ssao_groove_strength);
     shader->set_uniform("panel_radius_mm", er.ssao_panel_radius_mm);
     shader->set_uniform("panel_max_depth_mm", er.ssao_panel_max_depth_mm);
     shader->set_uniform("panel_strength", er.ssao_panel_strength);
-    shader->set_uniform("bed_contact_strength", er.ssao_bed_contact_strength);
+    shader->set_uniform("bed_contact_strength", 0.0f);
     shader->set_uniform("is_ortho", camera.get_type() == Camera::EType::Ortho ? 1 : 0);
     const auto& vp = camera.get_viewport();
     const double px_w = (vp[2] > 0) ? static_cast<double>(vp[2]) : static_cast<double>(width);
@@ -8018,20 +8044,11 @@ void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int hei
     glsafe(::glActiveTexture(GL_TEXTURE0));
     glsafe(::glBindTexture(GL_TEXTURE_2D, ssao_depth_texture_id));
     m_background.render();
-    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
     shader->stop_using();
     glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
 
-    // The red AO channel belongs to filament and the green channel belongs to
-    // the build plate. Composite both across the whole frame: all non-target
-    // pixels carry 1.0 in that channel. This deliberately avoids a plate
-    // stencil depth-test here. A settled toolpath frame is blitted from its
-    // own FBO, whose depth format may not copy to the window depth attachment;
-    // using that stale window depth for the stencil could classify a visible
-    // toolpath region as plate and leave a static, unshaded hole after zooming.
     glsafe(::glDisable(GL_BLEND));
     glsafe(::glDisable(GL_DEPTH_TEST));
-
     blur_shader->start_using();
     blur_shader->set_uniform("view_model_matrix", Transform3d::Identity());
     blur_shader->set_uniform("projection_matrix", Transform3d::Identity());
@@ -8042,43 +8059,22 @@ void GLCanvas3D::_render_toolpath_ssao_pass(unsigned int width, unsigned int hei
     blur_shader->set_uniform("z_near", camera.get_near_z());
     blur_shader->set_uniform("z_far", camera.get_far_z());
     blur_shader->set_uniform("is_ortho", camera.get_type() == Camera::EType::Ortho ? 1 : 0);
-    blur_shader->set_uniform("composite_bed_contact", 0);
     blur_shader->set_uniform("blur_sharpness", er.ssao_blur_sharpness);
-    blur_shader->set_uniform("reflection_strength", er.screen_space_reflection ? er.screen_space_reflection_strength : 0.0f);
-    blur_shader->set_uniform("inverse_view_projection_matrix", (camera.get_projection_matrix() * camera.get_view_matrix()).inverse());
-    blur_shader->set_uniform("view_projection_matrix", camera.get_projection_matrix() * camera.get_view_matrix());
-    blur_shader->set_uniform("camera_position", Vec3f(camera.get_position().cast<float>()));
-
     glsafe(::glActiveTexture(GL_TEXTURE0));
     glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
     glsafe(::glActiveTexture(GL_TEXTURE1));
     glsafe(::glBindTexture(GL_TEXTURE_2D, ssao_depth_texture_id));
     glsafe(::glActiveTexture(GL_TEXTURE2));
     glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_ao_texture_id));
+    // The packed red/green AO factors are intentionally composited in one
+    // opaque draw. A second bed-only draw would overwrite filament AO across
+    // every pixel where the bed factor is 1.0.
     m_background.render();
-    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
-    glsafe(::glActiveTexture(GL_TEXTURE1));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
-    glsafe(::glActiveTexture(GL_TEXTURE0));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
-
-    // The green channel is 1.0 outside the plate, so this adds a contact
-    // shadow only to the bed without relying on window-depth stencil state.
-    blur_shader->set_uniform("composite_bed_contact", 1);
-    glsafe(::glActiveTexture(GL_TEXTURE0));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
-    glsafe(::glActiveTexture(GL_TEXTURE1));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, ssao_depth_texture_id));
-    glsafe(::glActiveTexture(GL_TEXTURE2));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_ao_texture_id));
-    m_background.render();
-    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
-    glsafe(::glActiveTexture(GL_TEXTURE1));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
-    glsafe(::glActiveTexture(GL_TEXTURE0));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
     blur_shader->stop_using();
-
+    if (trace_pass)
+        BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] SSAO pass complete: sampled_depth_texture=" << ssao_depth_texture_id
+                                << " intensity=" << er.ssao_intensity
+                                << " radius_mm=" << er.ssao_radius_mm;
     glsafe(::glEnable(GL_DEPTH_TEST));
     glsafe(::glEnable(GL_BLEND));
     glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));

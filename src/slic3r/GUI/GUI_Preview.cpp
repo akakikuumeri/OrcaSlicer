@@ -28,6 +28,10 @@
 #include <wx/combobox.h>
 #include <wx/checkbox.h>
 
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+
 // this include must follow the wxWidgets ones or it won't compile on Windows -> see http://trac.wxwidgets.org/ticket/2421
 #include "libslic3r/Print.hpp"
 #include "libslic3r/SLAPrint.hpp"
@@ -36,6 +40,30 @@
 #ifdef _WIN32
 #include "BitmapComboBox.hpp"
 #endif
+
+namespace {
+
+void preview_trace(const char *format, ...)
+{
+    const char *temp_dir = std::getenv("TEMP");
+    if (temp_dir == nullptr)
+        return;
+
+    char path[1024];
+    std::snprintf(path, sizeof(path), "%s\\orca_preview_trace.log", temp_dir);
+    FILE *file = std::fopen(path, "a");
+    if (file == nullptr)
+        return;
+
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(file, format, args);
+    va_end(args);
+    std::fputc('\n', file);
+    std::fclose(file);
+}
+
+}
 
 namespace Slic3r {
 namespace GUI {
@@ -341,6 +369,9 @@ void Preview::load_print(bool keep_z_range, bool only_gcode)
 //BBS: add only gcode mode
 void Preview::reload_print(bool only_gcode)
 {
+    preview_trace("[PreviewTrace] Preview::reload_print: shown=%d only_gcode=%d pending_on_show=%d loaded_print=%d",
+                  IsShown() ? 1 : 0, only_gcode ? 1 : 0, m_pending_reload_on_show ? 1 : 0,
+                  m_loaded_print != nullptr ? 1 : 0);
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" %1%: enter")%__LINE__;
 
     //BBS: add m_loaded_print logic
@@ -425,6 +456,8 @@ void Preview::on_size(wxSizeEvent& evt)
 void Preview::on_show(wxShowEvent& evt)
 {
     evt.Skip();
+    preview_trace("[PreviewTrace] Preview::on_show: shown=%d pending_on_show=%d",
+                  evt.IsShown() ? 1 : 0, m_pending_reload_on_show ? 1 : 0);
     if (!evt.IsShown())
         return;
 
@@ -433,14 +466,19 @@ void Preview::on_show(wxShowEvent& evt)
     // hidden GL canvas; consume it after the show event so a completed slice
     // immediately loads and schedules its first toolpath frame.
     CallAfter([this]() {
-        if (!IsShown() || !m_pending_reload_on_show)
+        preview_trace("[PreviewTrace] Preview::on_show CallAfter: shown=%d pending_on_show=%d",
+                      IsShown() ? 1 : 0, m_pending_reload_on_show ? 1 : 0);
+        if (!IsShown())
             return;
-        m_pending_reload_on_show = false;
-        reload_print(m_only_gcode);
+        if (m_pending_reload_on_show) {
+            m_pending_reload_on_show = false;
+            reload_print(m_only_gcode);
+        }
         if (m_canvas != nullptr) {
             m_canvas->set_as_dirty();
             m_canvas->request_extra_frame();
         }
+        Refresh();
     });
 }
 
@@ -657,6 +695,9 @@ void Preview::load_print_as_fff(bool keep_z_range, bool only_gcode)
 
     //BBS: add m_loaded_print logic
     const Print *print = m_process->fff_print();
+    preview_trace("[PreviewTrace] load_print_as_fff: shown=%d pending_on_show=%d loaded_print=%d gcode_result=%d only_gcode=%d",
+                  IsShown() ? 1 : 0, m_pending_reload_on_show ? 1 : 0, m_loaded_print != nullptr ? 1 : 0,
+                  m_gcode_result != nullptr ? 1 : 0, only_gcode ? 1 : 0);
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" %1%: previous print %2%, new print %3%")%__LINE__ %m_loaded_print %print;
     if ((m_loaded_print&&(m_loaded_print == print)) || m_process->current_printer_technology() != ptFFF) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" %1%: already loaded before, return directly")%__LINE__;
@@ -721,6 +762,8 @@ void Preview::load_print_as_fff(bool keep_z_range, bool only_gcode)
         m_canvas->set_selected_extruder(0);
         bool is_slice_result_valid = wxGetApp().plater()->get_partplate_list().get_curr_plate()->is_slice_result_valid();
         if (gcode_preview_data_valid && (is_slice_result_valid || only_gcode)) {
+            preview_trace("[PreviewTrace] load_print_as_fff branch=real_gcode_preview moves=%zu slice_valid=%d",
+                          m_gcode_result->moves.size(), is_slice_result_valid ? 1 : 0);
             // Load the real G-code preview.
             //BBS: add more log
             BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": will load gcode_preview from result, moves count %1%") % m_gcode_result->moves.size();
@@ -780,6 +823,8 @@ void Preview::load_print_as_fff(bool keep_z_range, bool only_gcode)
         // us back to visible can force a real reload_print() instead of
         // leaving the canvas on stale/shells-only geometry.
         m_pending_reload_on_show = true;
+        preview_trace("[PreviewTrace] load_print_as_fff branch=hidden_pending_reload moves=%zu only_gcode=%d",
+                      m_gcode_result->moves.size(), only_gcode ? 1 : 0);
         fprintf(stderr, "[DIAG] load_print_as_fff: hidden, setting m_pending_reload_on_show=true\n");
     }
 }

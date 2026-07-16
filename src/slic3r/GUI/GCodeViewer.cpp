@@ -1125,6 +1125,9 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
                 const std::vector<BoundingBoxf3>& exclude_bounding_box, ConfigOptionMode mode, bool only_gcode)
 {
     m_loaded_as_preview = false;
+    BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] load_as_gcode begin: result_id=" << gcode_result.id
+                            << " moves=" << gcode_result.moves.size()
+                            << " only_gcode=" << only_gcode;
 
     const bool current_top_layer_only = m_viewer.is_top_layer_only_view_range();
     const bool required_top_layer_only = get_app_config()->get_bool("seq_top_layer_only");
@@ -1271,6 +1274,9 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
     // send data to the viewer
     m_viewer.reset_default_extrusion_roles_colors();
     m_viewer.load(std::move(data));
+    BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] load_as_gcode viewer loaded: vertices=" << m_viewer.get_vertices_count()
+                            << " extrusion_roles=" << m_viewer.get_extrusion_roles().size()
+                            << " content_serial=" << m_toolpath_content_serial;
 
 // #if !VGCODE_ENABLE_COG_AND_TOOL_MARKERS
 //     const size_t vertices_count = m_viewer.get_vertices_count();
@@ -1609,6 +1615,23 @@ void GCodeViewer::render_extrusion_geometry(int canvas_width, int canvas_height)
         return;
 
     const libvgcode::ExtrusionRenderSettings& extrusion = m_viewer.get_extrusion_render_settings();
+    static size_t trace_serial = size_t(-1);
+    static unsigned int trace_frames = 0;
+    if (trace_serial != m_toolpath_content_serial) {
+        trace_serial = m_toolpath_content_serial;
+        trace_frames = 0;
+        BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] new render content: serial=" << trace_serial
+                                << " canvas=" << canvas_width << "x" << canvas_height
+                                << " roles=" << m_viewer.get_extrusion_roles().size()
+                                << " fast_preview=" << extrusion.fast_preview_while_moving
+                                << " ssao=" << extrusion.ssao_enabled;
+    }
+    if (trace_frames++ < 8) {
+        BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] render_extrusion_geometry frame=" << trace_frames
+                                << " serial=" << m_toolpath_content_serial
+                                << " fast_preview=" << extrusion.fast_preview_while_moving
+                                << " ssao=" << extrusion.ssao_enabled;
+    }
     if (extrusion.fast_preview_while_moving)
         render_interactive_toolpaths(canvas_width, canvas_height);
     else {
@@ -2542,6 +2565,20 @@ void GCodeViewer::render_toolpaths_fast_preview()
     m_viewer.render_fast_preview(view, projection);
 }
 
+void GCodeViewer::render_toolpaths_decimated_sdf_preview()
+{
+    // Keep the same SDF renderer and camera as the settled path, but ask the
+    // viewer to omit most layers for this transient interaction frame. Restore
+    // the setting immediately so the background refinement always renders the
+    // complete visible range and the cache keys remain full-quality keys.
+    auto settings = m_viewer.get_extrusion_render_settings();
+    const auto full_settings = settings;
+    settings.fast_preview_decimated_sdf = true;
+    m_viewer.set_extrusion_render_settings(settings);
+    render_toolpaths();
+    m_viewer.set_extrusion_render_settings(full_settings);
+}
+
 void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_height)
 {
     InteractivePreview& ip = m_interactive_preview;
@@ -2568,6 +2605,8 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         // These settings are either interaction policy or canvas post-effects;
         // none changes the pixels stored by libvgcode in the settled FBO.
         settings.fast_preview_while_moving = false;
+        settings.fast_preview_decimated_sdf = false;
+        settings.fast_preview_layer_stride = 0;
         settings.fast_preview_debounce_ms = 0.0f;
         settings.fast_preview_fade_ms = 0.0f;
         settings.ssao_enabled = false;
@@ -2662,6 +2701,35 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
     const bool debug_proxy_view = er.debug_hide_raytraced ||
         er.debug_wireframe_conservative || er.debug_wireframe_bounding ||
         er.debug_wireframe_vanilla;
+    static size_t trace_serial = size_t(-1);
+    static unsigned int trace_calls = 0;
+    if (trace_serial != m_toolpath_content_serial) {
+        trace_serial = m_toolpath_content_serial;
+        trace_calls = 0;
+    }
+    const unsigned int trace_call = ++trace_calls;
+    const bool trace_this_call = trace_call <= 12;
+    if (trace_this_call) {
+        BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] scheduler call=" << trace_call
+                                << " serial=" << m_toolpath_content_serial
+                                << " navigating=" << navigating
+                                << " has_settled=" << ip.has_settled_frame
+                                << " settled_shown=" << ip.settled_shown
+                                << " fence=" << (ip.fence != nullptr)
+                                << " debug_proxy=" << debug_proxy_view
+                                << " debounce_ms=" << er.fast_preview_debounce_ms
+                                << " ssao=" << er.ssao_enabled;
+    }
+    const auto trace_path = [&](const char* path) {
+        if (trace_this_call)
+            BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] scheduler path=" << path;
+    };
+    const auto render_interaction_frame = [&]() {
+        if (er.fast_preview_decimated_sdf)
+            render_toolpaths_decimated_sdf_preview();
+        else
+            render_toolpaths_fast_preview();
+    };
 
     bool camera_moved = !ip.has_camera || !camera_matches(ip.camera);
     const bool content_changed = !ip.has_observed_content ||
@@ -2718,13 +2786,19 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         ip.settled_view_type == view_type && ip.settled_content_serial == m_toolpath_content_serial &&
         settings_match(ip.settled_settings, er);
     if (cache_valid) {
+        trace_path("settled_cache");
         blit_settled_to_main();
         return;
     }
 
     // Keep the first Preview paint synchronous. After that, every invalidated
     // scene stays on the exact vanilla tube until the debounce expires.
-    if (!ip.has_settled_frame && !navigating && fence == nullptr && !debug_proxy_view) {
+    // The first frame after loading new G-code must not be classified as a
+    // camera-drag frame. During a tab switch wx can briefly retain the old
+    // mouse/wheel navigation state; using the mesh fallback here leaves the
+    // freshly opened Preview on the vanilla tube until a later refinement.
+    if (!ip.has_settled_frame && fence == nullptr && !debug_proxy_view) {
+        trace_path("first_synchronous_raytrace");
         render_toolpaths();
         capture_main_to_settled();
         ip.has_settled_frame = true;
@@ -2738,6 +2812,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
     }
 
     if (debug_proxy_view) {
+        trace_path("debug_live_raytrace");
         render_toolpaths();
         return;
     }
@@ -2747,13 +2822,14 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         const float elapsed_ms = std::chrono::duration<float, std::milli>(now - ip.fade_started).count();
         const float alpha = fade_ms > 0.0f ? std::clamp(elapsed_ms / fade_ms, 0.0f, 1.0f) : 1.0f;
         if (alpha >= 1.0f) {
+            trace_path("fade_complete");
             blit_settled_to_main();
             ip.fading = false;
             ip.settled_shown = true;
             return;
         }
 
-        render_toolpaths_fast_preview();
+        render_interaction_frame();
         m_toolpath_fast_frame_this_frame = true;
         const ImVec2 display_size = ImGui::GetIO().DisplaySize;
         ImGui::GetBackgroundDrawList()->AddImage(
@@ -2769,10 +2845,14 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
 
     const float quiet_ms = std::chrono::duration<float, std::milli>(now - ip.last_change).count();
     const bool launch_refinement = fence == nullptr && quiet_ms >= er.fast_preview_debounce_ms;
-    if (launch_refinement)
+    if (launch_refinement) {
+        trace_path("launch_background_raytrace");
         copy_main_base_to_settled();
+    } else {
+        trace_path("fast_mesh");
+    }
 
-    render_toolpaths_fast_preview();
+    render_interaction_frame();
     m_toolpath_fast_frame_this_frame = true;
 
     if (launch_refinement) {
@@ -4155,9 +4235,13 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         }
 
         bool ssao_enabled = er.ssao_enabled;
+        const bool old_ssao_enabled = er.ssao_enabled;
         if (imgui.checkbox(_u8L("SSAO (ambient occlusion)"), ssao_enabled))
             changed = true;
         er.ssao_enabled = ssao_enabled;
+        if (old_ssao_enabled != er.ssao_enabled)
+            BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] SSAO checkbox changed: "
+                                    << old_ssao_enabled << " -> " << er.ssao_enabled;
 
         if (er.ssao_enabled) {
             float ssao_intensity = er.ssao_intensity;
@@ -4205,10 +4289,9 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 changed = true;
             er.ssao_blur_sharpness = ssao_blur_sharpness;
 
-            float ssao_bed_contact_strength = er.ssao_bed_contact_strength;
-            if (imgui.slider_float("AO bed contact", &ssao_bed_contact_strength, 0.0f, 3.0f, "%.2f"))
-                changed = true;
-            er.ssao_bed_contact_strength = ssao_bed_contact_strength;
+            // Disabled until the preview renderer can mask the actual plate
+            // independently from low-Z toolpath geometry.
+            er.ssao_bed_contact_strength = 0.0f;
 
             ImGuiWrapper::text("Groove = adjacent beads; panel = larger cavities. Higher edge sharpness blurs less across depth edges.");
         }
@@ -4342,6 +4425,17 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 changed = true;
             er.fast_preview_while_moving = fast_preview_while_moving;
             if (er.fast_preview_while_moving) {
+                bool decimated_sdf = er.fast_preview_decimated_sdf;
+                if (imgui.checkbox(_u8L("Use decimated SDF instead of mesh"), decimated_sdf))
+                    changed = true;
+                er.fast_preview_decimated_sdf = decimated_sdf;
+                if (er.fast_preview_decimated_sdf) {
+                    int layer_stride = er.fast_preview_layer_stride;
+                    if (ImGui::SliderInt(into_u8(_u8L("SDF preview layer stride")).c_str(), &layer_stride, 2, 50))
+                        changed = true;
+                    er.fast_preview_layer_stride = layer_stride;
+                    ImGuiWrapper::text("Raymarches a sampled layer set while dragging, then fades to the full SDF.");
+                }
                 float debounce_ms = er.fast_preview_debounce_ms;
                 if (imgui.slider_float(into_u8(_u8L("Refinement debounce")).c_str(), &debounce_ms,
                                        0.0f, 500.0f, "%.0f ms"))
@@ -4363,6 +4457,11 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         if (changed) {
             const libvgcode::ExtrusionRenderSettings old_er = m_viewer.get_extrusion_render_settings();
             m_viewer.set_extrusion_render_settings(er);
+            BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] settings applied: ssao=" << er.ssao_enabled
+                                    << " intensity=" << er.ssao_intensity
+                                    << " radius_mm=" << er.ssao_radius_mm
+                                    << " depth_mm=" << er.ssao_max_depth_mm
+                                    << " content_serial=" << m_toolpath_content_serial;
             // SSAO is a canvas post-pass — it must not bust the settled SDF blit
             // cache. Doing so forced a full raymarch on every SSAO toggle/slider
             // nudge and made Preview feel hung until the app was killed.
@@ -4381,6 +4480,8 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 s.screen_space_reflection = false;
                 s.screen_space_reflection_strength = 0.0f;
                 s.fast_preview_while_moving = false;
+                s.fast_preview_decimated_sdf = false;
+                s.fast_preview_layer_stride = 0;
                 s.fast_preview_debounce_ms = 0.0f;
                 s.fast_preview_fade_ms = 0.0f;
                 return s;
@@ -4400,6 +4501,13 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         if (retract_changed)
             m_viewer.set_retract_marker_settings(rm);
         if (changed || retract_changed || proxy_debug_changed) {
+            BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] preview refresh requested: changed=" << changed
+                                    << " retract_changed=" << retract_changed
+                                    << " proxy_debug_changed=" << proxy_debug_changed
+                                    << " ssao=" << m_viewer.get_extrusion_render_settings().ssao_enabled
+                                    << " settled_shown=" << m_interactive_preview.settled_shown
+                                    << " has_settled=" << m_interactive_preview.has_settled_frame
+                                    << " fence=" << (m_interactive_preview.fence != nullptr);
             // Always dirty the Preview canvas. Relying only on ImGui's extra-frame
             // flag can lose the follow-up paint (FPS throttle clears it before
             // refresh), leaving the checkbox checked over a stale toolpath blit.

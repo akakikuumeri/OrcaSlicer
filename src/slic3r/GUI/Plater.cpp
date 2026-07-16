@@ -9985,6 +9985,12 @@ bool Plater::priv::warnings_dialog()
 //BBS: add project slice logic
 void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
 {
+    BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] slice completed: status=" << static_cast<int>(evt.status())
+                            << " success=" << evt.success()
+                            << " cancelled=" << evt.cancelled()
+                            << " error=" << evt.error()
+                            << " slice_all=" << m_slice_all
+                            << " current_panel=" << current_panel;
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": enter, m_ignore_event %1%, status %2%")%m_ignore_event %evt.status();
     //BBS:ignore cancel event for some special case
     if (m_ignore_event)
@@ -10157,6 +10163,10 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
     {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(":finished, reload print soon");
         m_is_slicing = false;
+        BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] slice finished reload_print: preview_shown="
+                                << (preview != nullptr && preview->IsShown())
+                                << " preview_pending="
+                                << (preview != nullptr && preview->has_pending_reload_on_show());
         this->preview->reload_print(false);
         /* BBS if in publishing progress */
         if (m_is_publishing) {

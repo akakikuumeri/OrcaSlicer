@@ -81,8 +81,10 @@ void main()
         weight_sum += weight;
     }
     vec2 ao = sum / weight_sum;
-    float factor = composite_bed_contact != 0 ? clamp(ao.g, 0.55, 1.0) : clamp(ao.r, 0.42, 1.0);
-    if (composite_bed_contact == 0)
-        factor *= 1.0 - top_face_reflection(tex_coord, texture(depth_texture, tex_coord).r);
+    // Composite both factors at once. A second opaque fullscreen draw for the
+    // green bed channel would otherwise replace the red filament AO with 1.0
+    // everywhere outside the plate.
+    float factor = clamp(ao.r, 0.42, 1.0) * clamp(ao.g, 0.55, 1.0);
+    factor *= 1.0 - top_face_reflection(tex_coord, texture(depth_texture, tex_coord).r);
     frag_color = vec4(base * factor, 1.0);
 }

@@ -1272,7 +1272,7 @@ private:
     void _render_fps_overlay(int fps) const;
     void _render_fxaa_pass(unsigned int width, unsigned int height);
     void _render_ssao_pass(unsigned int width, unsigned int height);
-    void _render_toolpath_ssao_pass(unsigned int width, unsigned int height, unsigned int depth_texture_id = 0);
+    void _render_toolpath_ssao_pass(unsigned int width, unsigned int height, unsigned int depth_texture_id);
     // Ensure m_plate_shadow_mask matches the current build volume; draw it for stencil.
     void _render_plate_stencil_mask(GLShaderProgram& shader, const Transform3d& view_matrix);
     void _render_background();
