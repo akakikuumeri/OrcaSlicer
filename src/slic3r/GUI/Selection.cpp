@@ -2215,10 +2215,13 @@ void Selection::fill_color(int extruder_id)
 std::vector<unsigned int> Selection::get_volume_idxs_from_object(unsigned int object_idx) const
 {
     std::vector<unsigned int> idxs;
+    if (m_volumes == nullptr)
+        return idxs;
 
     for (unsigned int i = 0; i < (unsigned int)m_volumes->size(); ++i)
     {
-        if ((*m_volumes)[i]->object_idx() == (int)object_idx)
+        const GLVolume* v = (*m_volumes)[i];
+        if (v != nullptr && v->object_idx() == (int)object_idx)
             idxs.push_back(i);
     }
 
@@ -2228,11 +2231,13 @@ std::vector<unsigned int> Selection::get_volume_idxs_from_object(unsigned int ob
 std::vector<unsigned int> Selection::get_volume_idxs_from_instance(unsigned int object_idx, unsigned int instance_idx) const
 {
     std::vector<unsigned int> idxs;
+    if (m_volumes == nullptr)
+        return idxs;
 
     for (unsigned int i = 0; i < (unsigned int)m_volumes->size(); ++i)
     {
         const GLVolume* v = (*m_volumes)[i];
-        if ((v->object_idx() == (int)object_idx) && (v->instance_idx() == (int)instance_idx))
+        if (v != nullptr && (v->object_idx() == (int)object_idx) && (v->instance_idx() == (int)instance_idx))
             idxs.push_back(i);
     }
 
@@ -2242,11 +2247,13 @@ std::vector<unsigned int> Selection::get_volume_idxs_from_instance(unsigned int 
 std::vector<unsigned int> Selection::get_volume_idxs_from_volume(unsigned int object_idx, unsigned int instance_idx, unsigned int volume_idx) const
 {
     std::vector<unsigned int> idxs;
+    if (m_volumes == nullptr)
+        return idxs;
 
     for (unsigned int i = 0; i < (unsigned int)m_volumes->size(); ++i)
     {
         const GLVolume* v = (*m_volumes)[i];
-        if ((v->object_idx() == (int)object_idx) && (v->volume_idx() == (int)volume_idx))
+        if (v != nullptr && (v->object_idx() == (int)object_idx) && (v->volume_idx() == (int)volume_idx))
         {
             if (((int)instance_idx != -1) && (v->instance_idx() == (int)instance_idx))
                 idxs.push_back(i);

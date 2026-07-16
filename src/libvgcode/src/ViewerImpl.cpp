@@ -1950,14 +1950,6 @@ void ViewerImpl::update_enabled_entities()
     for (size_t i = range[0]; i < range[1]; ++i) {
         const PathVertex& v = m_vertices[i];
 
-        // The interactive decimated-SDF mode deliberately keeps only a
-        // regular layer sample. It is temporary; the scheduler restores this
-        // flag before launching the settled full-SDF render.
-        const auto& preview = m_settings.extrusion_render;
-        if (preview.fast_preview_decimated_sdf && preview.fast_preview_layer_stride > 1 &&
-            (static_cast<size_t>(v.layer_id) % static_cast<size_t>(preview.fast_preview_layer_stride)) != 0)
-            continue;
-
         if (!m_valid_lines_bitset[i] && !v.is_option())
             continue;
         if (v.is_travel()) {
@@ -2677,8 +2669,6 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
         m_settings.extrusion_render.fast_preview_debounce_ms, 0.0f, 1000.0f);
     m_settings.extrusion_render.fast_preview_fade_ms = std::clamp(
         m_settings.extrusion_render.fast_preview_fade_ms, 0.0f, 1000.0f);
-    m_settings.extrusion_render.fast_preview_layer_stride = std::clamp(
-        m_settings.extrusion_render.fast_preview_layer_stride, 2, 100);
     m_settings.extrusion_render.ssao_radius_mm = std::clamp(m_settings.extrusion_render.ssao_radius_mm, 0.05f, 40.0f);
     m_settings.extrusion_render.ssao_bias_mm = std::clamp(m_settings.extrusion_render.ssao_bias_mm, 0.0f, 2.0f);
     m_settings.extrusion_render.ssao_max_depth_mm = std::clamp(m_settings.extrusion_render.ssao_max_depth_mm, 0.05f, 40.0f);
@@ -2693,6 +2683,21 @@ void ViewerImpl::set_extrusion_render_settings(const ExtrusionRenderSettings& se
     // low-Z preview geometry. Force legacy saved values off until it has an
     // explicit plate mask.
     m_settings.extrusion_render.ssao_bed_contact_strength = 0.0f;
+    m_settings.extrusion_render.realistic_ssao_radius_min_px = std::clamp(m_settings.extrusion_render.realistic_ssao_radius_min_px, 1.0f, 64.0f);
+    m_settings.extrusion_render.realistic_ssao_radius_max_px = std::clamp(m_settings.extrusion_render.realistic_ssao_radius_max_px,
+        m_settings.extrusion_render.realistic_ssao_radius_min_px, 64.0f);
+    m_settings.extrusion_render.realistic_ssao_depth_threshold_min = std::clamp(m_settings.extrusion_render.realistic_ssao_depth_threshold_min, 0.0f, 4.0f);
+    m_settings.extrusion_render.realistic_ssao_depth_threshold_max = std::clamp(m_settings.extrusion_render.realistic_ssao_depth_threshold_max,
+        m_settings.extrusion_render.realistic_ssao_depth_threshold_min + 0.0001f, 8.0f);
+    m_settings.extrusion_render.realistic_ssao_intensity = std::clamp(m_settings.extrusion_render.realistic_ssao_intensity, 0.0f, 3.0f);
+    m_settings.extrusion_render.realistic_ssao_falloff_power = std::clamp(m_settings.extrusion_render.realistic_ssao_falloff_power, 0.1f, 8.0f);
+    m_settings.extrusion_render.realistic_ssao_normal_min = std::clamp(m_settings.extrusion_render.realistic_ssao_normal_min, -1.0f, 1.0f);
+    m_settings.extrusion_render.realistic_ssao_normal_max = std::clamp(m_settings.extrusion_render.realistic_ssao_normal_max,
+        m_settings.extrusion_render.realistic_ssao_normal_min + 0.001f, 1.0f);
+    m_settings.extrusion_render.realistic_ssao_normal_rejection = std::clamp(m_settings.extrusion_render.realistic_ssao_normal_rejection, 0.0f, 1.0f);
+    m_settings.extrusion_render.realistic_ssao_side_floor = std::clamp(m_settings.extrusion_render.realistic_ssao_side_floor, 0.0f, 1.0f);
+    m_settings.extrusion_render.realistic_ssao_up_floor = std::clamp(m_settings.extrusion_render.realistic_ssao_up_floor, 0.0f, 1.0f);
+    m_settings.extrusion_render.realistic_ssao_up_brightness_boost = std::clamp(m_settings.extrusion_render.realistic_ssao_up_brightness_boost, 0.0f, 1.0f);
     // Chunk list is rebuilt from CPU caches; not every frame, only when these
     // change (cap_radius_scale feeds the precomputed descriptor AABB padding).
     if (old_max_chunk != m_settings.extrusion_render.max_chunk_vertices ||

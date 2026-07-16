@@ -916,9 +916,15 @@ template<typename T> void StackImpl::load_mutable_object(const Slic3r::ObjectID 
 // Store the current application state onto the Undo / Redo stack, remove all snapshots after m_active_snapshot_time.
 void StackImpl::take_snapshot(const std::string& snapshot_name, const Slic3r::Model& model, const Slic3r::GUI::Selection& selection, const Slic3r::GUI::GLGizmosManager& gizmos, const SnapshotData &snapshot_data)
 {
-	Slic3r::GUI::PartPlateList& plate_list = GUI::wxGetApp().plater()->get_partplate_list();
+    Slic3r::GUI::Plater* plater = GUI::wxGetApp().plater();
+    // A bootstrap New Project event may arrive before the application has
+    // attached its Plater. There is no user-visible state to preserve yet.
+    if (plater == nullptr)
+        return;
 
-	take_snapshot(snapshot_name, model, selection, gizmos, plate_list, snapshot_data);
+    Slic3r::GUI::PartPlateList& plate_list = plater->get_partplate_list();
+
+    take_snapshot(snapshot_name, model, selection, gizmos, plate_list, snapshot_data);
 
 	return;
 }
@@ -940,10 +946,18 @@ void StackImpl::take_snapshot(const std::string& snapshot_name, const Slic3r::Mo
 	// Take new snapshots.
 	this->save_mutable_object<Slic3r::Model>(model);
 	m_selection.volumes_and_instances.clear();
-	m_selection.volumes_and_instances.reserve(selection.get_volume_idxs().size());
-	m_selection.mode = selection.get_mode();
-	for (unsigned int volume_idx : selection.get_volume_idxs())
-		m_selection.volumes_and_instances.emplace_back(selection.get_volume(volume_idx)->geometry_id);
+	if (snapshot_data.snapshot_type != SnapshotType::ProjectSeparator) {
+		m_selection.volumes_and_instances.reserve(selection.get_volume_idxs().size());
+		m_selection.mode = selection.get_mode();
+		for (unsigned int volume_idx : selection.get_volume_idxs()) {
+			if (const auto* volume = selection.get_volume(volume_idx); volume != nullptr)
+				m_selection.volumes_and_instances.emplace_back(volume->geometry_id);
+		}
+	} else {
+		// A New Project snapshot is taken before the canvas has refreshed its
+		// selection. The new project has no selection to serialize.
+		m_selection.mode = 0;
+	}
 	this->save_mutable_object<Selection>(m_selection);
     this->save_mutable_object<Slic3r::GUI::GLGizmosManager>(gizmos);
 

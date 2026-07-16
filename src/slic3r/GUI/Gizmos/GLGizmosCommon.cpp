@@ -495,8 +495,9 @@ return true;
 
 void ModelObjectsInfo::on_update()
 {
-    if (!get_pool()->get_canvas()->get_model()->objects.empty()) {
-        m_model_objects = get_pool()->get_canvas()->get_model()->objects;
+    const Model* model = get_pool()->get_canvas()->get_model();
+    if (model != nullptr && !model->objects.empty()) {
+        m_model_objects = model->objects;
     }
     else {
         m_model_objects.clear();

@@ -674,6 +674,10 @@ public:
         GLModel m_perimeter;
         bool m_render_fill{ true };
         bool m_visible{ false };
+        // Avoid resetting the default-constructed models during early startup.
+        // The first empty background-process update arrives before this overlay
+        // has been populated.
+        bool m_has_geometry{ false };
 
         std::vector<Pointf3s> m_hull_2d_cache;
 
@@ -1271,7 +1275,7 @@ private:
     bool _is_fps_overlay_enabled() const;
     void _render_fps_overlay(int fps) const;
     void _render_fxaa_pass(unsigned int width, unsigned int height);
-    void _render_ssao_pass(unsigned int width, unsigned int height);
+    void _render_ssao_pass(unsigned int width, unsigned int height, unsigned int depth_texture_id = 0);
     void _render_toolpath_ssao_pass(unsigned int width, unsigned int height, unsigned int depth_texture_id);
     // Ensure m_plate_shadow_mask matches the current build volume; draw it for stencil.
     void _render_plate_stencil_mask(GLShaderProgram& shader, const Transform3d& view_matrix);

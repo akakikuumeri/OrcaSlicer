@@ -157,6 +157,20 @@ struct ExtrusionRenderSettings
     // field preserves the renderer settings ABI and makes old saved values
     // harmless.
     float ssao_bed_contact_strength{ 0.0f };
+    // Vanilla Realistic View SSAO parameters. They map directly to ssao.fs so
+    // artists can tune the preview look without editing GLSL.
+    float realistic_ssao_radius_min_px{ 2.0f };
+    float realistic_ssao_radius_max_px{ 4.0f };
+    float realistic_ssao_depth_threshold_min{ 0.008f };
+    float realistic_ssao_depth_threshold_max{ 0.040f };
+    float realistic_ssao_intensity{ 0.60f };
+    float realistic_ssao_falloff_power{ 2.0f };
+    float realistic_ssao_normal_min{ 0.75f };
+    float realistic_ssao_normal_max{ 0.95f };
+    float realistic_ssao_normal_rejection{ 0.60f };
+    float realistic_ssao_side_floor{ 0.55f };
+    float realistic_ssao_up_floor{ 0.85f };
+    float realistic_ssao_up_brightness_boost{ 0.15f };
     // Debug: darken every second parent polyline chunk so chunk boundaries
     // (and the effect of Max chunk vertices) are visible on screen. Tight
     // proxies belonging to one parent receive the same tint.
@@ -178,10 +192,6 @@ struct ExtrusionRenderSettings
     // raymarched frame in the background as soon as the GPU is free and the
     // camera has stopped moving.
     bool  fast_preview_while_moving{ true };
-    // Optional alternative to the vanilla mesh preview: raymarch only every
-    // Nth visible layer while navigating, then refine to the full SDF frame.
-    bool  fast_preview_decimated_sdf{ false };
-    int   fast_preview_layer_stride{ 10 };
     // Delay after the latest camera/content change before a detailed frame is
     // submitted. A non-zero delay keeps a short navigation pause from putting
     // an expensive, non-cancellable GL job in front of the next fast frame.
@@ -235,9 +245,10 @@ struct FrameRenderProfile
 //
 // Option marker shape (preview) — applies to all legend markers
 // (retract, unretract, seam, tool change, etc.).
-// LayeredDrop = a squashed main sphere with two small embedded onion beads.
-// Its widest diameter matches the preceding extrusion at the default size. Z/XY
-// scale from the local layer height and preceding line width in the options shader.
+// LayeredDrop = three plump overlapping ovals capped by a short triangular
+// tip (💩 silhouette). Widest diameter matches the preceding extrusion at the
+// default size. Z/XY scale from the local layer height and preceding line
+// width in the options shader.
 //
 enum class ERetractMarkerStyle : uint8_t
 {

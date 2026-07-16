@@ -2565,20 +2565,6 @@ void GCodeViewer::render_toolpaths_fast_preview()
     m_viewer.render_fast_preview(view, projection);
 }
 
-void GCodeViewer::render_toolpaths_decimated_sdf_preview()
-{
-    // Keep the same SDF renderer and camera as the settled path, but ask the
-    // viewer to omit most layers for this transient interaction frame. Restore
-    // the setting immediately so the background refinement always renders the
-    // complete visible range and the cache keys remain full-quality keys.
-    auto settings = m_viewer.get_extrusion_render_settings();
-    const auto full_settings = settings;
-    settings.fast_preview_decimated_sdf = true;
-    m_viewer.set_extrusion_render_settings(settings);
-    render_toolpaths();
-    m_viewer.set_extrusion_render_settings(full_settings);
-}
-
 void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_height)
 {
     InteractivePreview& ip = m_interactive_preview;
@@ -2605,8 +2591,6 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         // These settings are either interaction policy or canvas post-effects;
         // none changes the pixels stored by libvgcode in the settled FBO.
         settings.fast_preview_while_moving = false;
-        settings.fast_preview_decimated_sdf = false;
-        settings.fast_preview_layer_stride = 0;
         settings.fast_preview_debounce_ms = 0.0f;
         settings.fast_preview_fade_ms = 0.0f;
         settings.ssao_enabled = false;
@@ -2620,6 +2604,18 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         settings.ssao_panel_strength = 0.0f;
         settings.ssao_blur_sharpness = 0.0f;
         settings.ssao_bed_contact_strength = 0.0f;
+        settings.realistic_ssao_radius_min_px = 0.0f;
+        settings.realistic_ssao_radius_max_px = 0.0f;
+        settings.realistic_ssao_depth_threshold_min = 0.0f;
+        settings.realistic_ssao_depth_threshold_max = 0.0f;
+        settings.realistic_ssao_intensity = 0.0f;
+        settings.realistic_ssao_falloff_power = 0.0f;
+        settings.realistic_ssao_normal_min = 0.0f;
+        settings.realistic_ssao_normal_max = 0.0f;
+        settings.realistic_ssao_normal_rejection = 0.0f;
+        settings.realistic_ssao_side_floor = 0.0f;
+        settings.realistic_ssao_up_floor = 0.0f;
+        settings.realistic_ssao_up_brightness_boost = 0.0f;
         settings.screen_space_reflection = false;
         settings.screen_space_reflection_strength = 0.0f;
         return settings;
@@ -2724,12 +2720,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         if (trace_this_call)
             BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] scheduler path=" << path;
     };
-    const auto render_interaction_frame = [&]() {
-        if (er.fast_preview_decimated_sdf)
-            render_toolpaths_decimated_sdf_preview();
-        else
-            render_toolpaths_fast_preview();
-    };
+    const auto render_interaction_frame = [&]() { render_toolpaths_fast_preview(); };
 
     bool camera_moved = !ip.has_camera || !camera_matches(ip.camera);
     const bool content_changed = !ip.has_observed_content ||
@@ -4244,56 +4235,23 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                                     << old_ssao_enabled << " -> " << er.ssao_enabled;
 
         if (er.ssao_enabled) {
-            float ssao_intensity = er.ssao_intensity;
-            if (imgui.slider_float(into_u8(_u8L("SSAO intensity")).c_str(), &ssao_intensity, 0.0f, 1.0f, "%.2f"))
-                changed = true;
-            er.ssao_intensity = ssao_intensity;
-
-            float ssao_radius_mm = er.ssao_radius_mm;
-            if (imgui.slider_float("SSAO radius (mm)", &ssao_radius_mm, 0.1f, 30.0f, "%.2f"))
-                changed = true;
-            er.ssao_radius_mm = ssao_radius_mm;
-
-            float ssao_bias_mm = er.ssao_bias_mm;
-            if (imgui.slider_float("SSAO bias (mm)", &ssao_bias_mm, 0.0f, 1.0f, "%.3f"))
-                changed = true;
-            er.ssao_bias_mm = ssao_bias_mm;
-
-            float ssao_max_depth_mm = er.ssao_max_depth_mm;
-            if (imgui.slider_float("SSAO max depth (mm)", &ssao_max_depth_mm, 0.1f, 30.0f, "%.2f"))
-                changed = true;
-            er.ssao_max_depth_mm = ssao_max_depth_mm;
-
-            float ssao_groove_strength = er.ssao_groove_strength;
-            if (imgui.slider_float("AO groove strength", &ssao_groove_strength, 0.0f, 3.0f, "%.2f"))
-                changed = true;
-            er.ssao_groove_strength = ssao_groove_strength;
-
-            float ssao_panel_radius_mm = er.ssao_panel_radius_mm;
-            if (imgui.slider_float("AO panel radius (mm)", &ssao_panel_radius_mm, 1.0f, 30.0f, "%.1f"))
-                changed = true;
-            er.ssao_panel_radius_mm = ssao_panel_radius_mm;
-
-            float ssao_panel_max_depth_mm = er.ssao_panel_max_depth_mm;
-            if (imgui.slider_float("AO panel depth (mm)", &ssao_panel_max_depth_mm, 0.5f, 30.0f, "%.1f"))
-                changed = true;
-            er.ssao_panel_max_depth_mm = ssao_panel_max_depth_mm;
-
-            float ssao_panel_strength = er.ssao_panel_strength;
-            if (imgui.slider_float("AO panel strength", &ssao_panel_strength, 0.0f, 3.0f, "%.2f"))
-                changed = true;
-            er.ssao_panel_strength = ssao_panel_strength;
-
-            float ssao_blur_sharpness = er.ssao_blur_sharpness;
-            if (imgui.slider_float("AO edge sharpness", &ssao_blur_sharpness, 0.25f, 16.0f, "%.2f"))
-                changed = true;
-            er.ssao_blur_sharpness = ssao_blur_sharpness;
-
-            // Disabled until the preview renderer can mask the actual plate
-            // independently from low-Z toolpath geometry.
-            er.ssao_bed_contact_strength = 0.0f;
-
-            ImGuiWrapper::text("Groove = adjacent beads; panel = larger cavities. Higher edge sharpness blurs less across depth edges.");
+            ImGuiWrapper::text("Vanilla SSAO controls (screen pixels / linear depth):");
+            const auto slider = [&](const char* label, float& value, float min_value, float max_value, const char* format) {
+                if (imgui.slider_float(label, &value, min_value, max_value, format))
+                    changed = true;
+            };
+            slider("AO radius min (px)", er.realistic_ssao_radius_min_px, 1.0f, 64.0f, "%.1f");
+            slider("AO radius max (px)", er.realistic_ssao_radius_max_px, 1.0f, 64.0f, "%.1f");
+            slider("AO depth threshold min", er.realistic_ssao_depth_threshold_min, 0.0f, 1.0f, "%.4f");
+            slider("AO depth threshold max", er.realistic_ssao_depth_threshold_max, 0.001f, 2.0f, "%.4f");
+            slider("AO intensity", er.realistic_ssao_intensity, 0.0f, 3.0f, "%.2f");
+            slider("AO falloff power", er.realistic_ssao_falloff_power, 0.1f, 8.0f, "%.2f");
+            slider("AO normal min", er.realistic_ssao_normal_min, -1.0f, 1.0f, "%.2f");
+            slider("AO normal max", er.realistic_ssao_normal_max, -1.0f, 1.0f, "%.2f");
+            slider("AO normal rejection", er.realistic_ssao_normal_rejection, 0.0f, 1.0f, "%.2f");
+            slider("AO side floor", er.realistic_ssao_side_floor, 0.0f, 1.0f, "%.2f");
+            slider("AO top floor", er.realistic_ssao_up_floor, 0.0f, 1.0f, "%.2f");
+            slider("AO top brightness", er.realistic_ssao_up_brightness_boost, 0.0f, 1.0f, "%.2f");
         }
 
         // Top-level (not nested under Chunking): toggles apply after the toolpath
@@ -4425,17 +4383,6 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 changed = true;
             er.fast_preview_while_moving = fast_preview_while_moving;
             if (er.fast_preview_while_moving) {
-                bool decimated_sdf = er.fast_preview_decimated_sdf;
-                if (imgui.checkbox(_u8L("Use decimated SDF instead of mesh"), decimated_sdf))
-                    changed = true;
-                er.fast_preview_decimated_sdf = decimated_sdf;
-                if (er.fast_preview_decimated_sdf) {
-                    int layer_stride = er.fast_preview_layer_stride;
-                    if (ImGui::SliderInt(into_u8(_u8L("SDF preview layer stride")).c_str(), &layer_stride, 2, 50))
-                        changed = true;
-                    er.fast_preview_layer_stride = layer_stride;
-                    ImGuiWrapper::text("Raymarches a sampled layer set while dragging, then fades to the full SDF.");
-                }
                 float debounce_ms = er.fast_preview_debounce_ms;
                 if (imgui.slider_float(into_u8(_u8L("Refinement debounce")).c_str(), &debounce_ms,
                                        0.0f, 500.0f, "%.0f ms"))
@@ -4477,11 +4424,21 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 s.ssao_panel_strength = 0.0f;
                 s.ssao_blur_sharpness = 0.0f;
                 s.ssao_bed_contact_strength = 0.0f;
+                s.realistic_ssao_radius_min_px = 0.0f;
+                s.realistic_ssao_radius_max_px = 0.0f;
+                s.realistic_ssao_depth_threshold_min = 0.0f;
+                s.realistic_ssao_depth_threshold_max = 0.0f;
+                s.realistic_ssao_intensity = 0.0f;
+                s.realistic_ssao_falloff_power = 0.0f;
+                s.realistic_ssao_normal_min = 0.0f;
+                s.realistic_ssao_normal_max = 0.0f;
+                s.realistic_ssao_normal_rejection = 0.0f;
+                s.realistic_ssao_side_floor = 0.0f;
+                s.realistic_ssao_up_floor = 0.0f;
+                s.realistic_ssao_up_brightness_boost = 0.0f;
                 s.screen_space_reflection = false;
                 s.screen_space_reflection_strength = 0.0f;
                 s.fast_preview_while_moving = false;
-                s.fast_preview_decimated_sdf = false;
-                s.fast_preview_layer_stride = 0;
                 s.fast_preview_debounce_ms = 0.0f;
                 s.fast_preview_fade_ms = 0.0f;
                 return s;

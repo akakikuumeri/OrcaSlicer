@@ -930,6 +930,16 @@ void GLCanvas3D::Tooltip::render(const Vec2d& mouse_position, GLCanvas3D& canvas
 //BBS: add height limit logic
 void GLCanvas3D::SequentialPrintClearance::set_polygons(const Polygons& polygons, const std::vector<std::pair<Polygon, float>>& height_polygons)
 {
+    const bool has_geometry = !polygons.empty() || !height_polygons.empty();
+
+    // Empty updates only clear this hidden overlay. Keeping its existing CPU
+    // and GPU buffers is harmless, and avoids touching GL models while the
+    // canvas is still being constructed during startup.
+    if (!has_geometry) {
+        m_has_geometry = false;
+        return;
+    }
+
     //BBS: add height limit logic
     m_height_limit.reset();
     m_perimeter.reset();
@@ -983,6 +993,8 @@ void GLCanvas3D::SequentialPrintClearance::set_polygons(const Polygons& polygons
 
         m_height_limit.init_from(std::move(height_fill_data));
     }
+
+    m_has_geometry = has_geometry;
 }
 
 void GLCanvas3D::SequentialPrintClearance::render()
@@ -2117,8 +2129,8 @@ void GLCanvas3D::render(bool only_init)
             last_toolpath_ssao_depth = toolpath_ssao_depth;
         }
         if (toolpath_ssao_enabled && render_toolpath_post_process)
-            _render_toolpath_ssao_pass(static_cast<unsigned int>(cnv_size.get_width()), static_cast<unsigned int>(cnv_size.get_height()),
-                                       toolpath_ssao_depth);
+            _render_ssao_pass(static_cast<unsigned int>(cnv_size.get_width()), static_cast<unsigned int>(cnv_size.get_height()),
+                              toolpath_ssao_depth);
         m_gcode_viewer.render_overlay_ui(cnv_size.get_width(), cnv_size.get_height(), gcode_right_margin);
 
         // Apply this frame's layer/moves slider drag now that render_overlay_ui()
@@ -7815,7 +7827,7 @@ void GLCanvas3D::_render_fxaa_pass(unsigned int width, unsigned int height)
     glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
 }
 
-void GLCanvas3D::_render_ssao_pass(unsigned int width, unsigned int height)
+void GLCanvas3D::_render_ssao_pass(unsigned int width, unsigned int height, unsigned int depth_texture_id)
 {
     if (width == 0 || height == 0)
         return;
@@ -7851,10 +7863,15 @@ void GLCanvas3D::_render_ssao_pass(unsigned int width, unsigned int height)
 
     glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
     glsafe(::glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_depth_texture_id));
-    glsafe(::glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height));
+    const unsigned int ssao_depth_texture_id = depth_texture_id != 0 ? depth_texture_id : m_ssao_depth_texture_id;
+    if (depth_texture_id == 0) {
+        glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_depth_texture_id));
+        glsafe(::glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height));
+    }
 
     const Camera& camera = wxGetApp().plater()->get_camera();
+    const auto& er = m_gcode_viewer.get_extrusion_render_settings();
+    const bool use_depth_plane_bed_mask = depth_texture_id != 0;
 
     GLint prev_stencil_mask = 0xFF;
     glsafe(::glGetIntegerv(GL_STENCIL_WRITEMASK, &prev_stencil_mask));
@@ -7868,37 +7885,40 @@ void GLCanvas3D::_render_ssao_pass(unsigned int width, unsigned int height)
     glsafe(::glDisable(GL_DEPTH_TEST));
     glsafe(::glDisable(GL_BLEND));
 
-    // Build stencil mask for bed/plate and apply SSAO only outside this mask.
-    glsafe(::glEnable(GL_STENCIL_TEST));
-    glsafe(::glStencilMask(0xFF));
-    glsafe(::glClearStencil(0));
-    glsafe(::glClear(GL_STENCIL_BUFFER_BIT));
-    glsafe(::glStencilFunc(GL_ALWAYS, 1, 0xFF));
-    glsafe(::glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE));
-    // Mark only visible plate pixels (do not exclude objects in front of plate).
-    glsafe(::glEnable(GL_DEPTH_TEST));
-    glsafe(::glDepthMask(GL_FALSE));
-    glsafe(::glDepthFunc(GL_LEQUAL));
-
     GLboolean prev_color_mask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
     glsafe(::glGetBooleanv(GL_COLOR_WRITEMASK, prev_color_mask));
-    glsafe(::glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE));
+    if (!use_depth_plane_bed_mask) {
+        // Normal Realistic View uses the window depth buffer and can retain its
+        // exact plate stencil. Raytraced Preview instead uses the matching
+        // sampled-depth plane test in ssao.fs below.
+        glsafe(::glEnable(GL_STENCIL_TEST));
+        glsafe(::glStencilMask(0xFF));
+        glsafe(::glClearStencil(0));
+        glsafe(::glClear(GL_STENCIL_BUFFER_BIT));
+        glsafe(::glStencilFunc(GL_ALWAYS, 1, 0xFF));
+        glsafe(::glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE));
+        glsafe(::glEnable(GL_DEPTH_TEST));
+        glsafe(::glDepthMask(GL_FALSE));
+        glsafe(::glDepthFunc(GL_LEQUAL));
+        glsafe(::glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE));
 
-    if (const BuildVolume& build_volume = m_bed.build_volume(); build_volume.valid()) {
-        GLShaderProgram* flat = wxGetApp().get_shader("flat");
-        if (flat != nullptr) {
-            flat->start_using();
-            flat->set_uniform("projection_matrix", camera.get_projection_matrix());
-            _render_plate_stencil_mask(*flat, camera.get_view_matrix());
-            flat->stop_using();
+        if (const BuildVolume& build_volume = m_bed.build_volume(); build_volume.valid()) {
+            GLShaderProgram* flat = wxGetApp().get_shader("flat");
+            if (flat != nullptr) {
+                flat->start_using();
+                flat->set_uniform("projection_matrix", camera.get_projection_matrix());
+                _render_plate_stencil_mask(*flat, camera.get_view_matrix());
+                flat->stop_using();
+            }
         }
+        glsafe(::glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE));
+        glsafe(::glStencilMask(0x00));
+        glsafe(::glStencilFunc(GL_NOTEQUAL, 1, 0xFF));
+        glsafe(::glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP));
+    } else {
+        glsafe(::glDisable(GL_STENCIL_TEST));
     }
-
-    glsafe(::glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE));
     glsafe(::glDisable(GL_DEPTH_TEST));
-    glsafe(::glStencilMask(0x00));
-    glsafe(::glStencilFunc(GL_NOTEQUAL, 1, 0xFF));
-    glsafe(::glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP));
 
     shader->start_using();
     shader->set_uniform("view_model_matrix", Transform3d::Identity());
@@ -7908,18 +7928,34 @@ void GLCanvas3D::_render_ssao_pass(unsigned int width, unsigned int height)
     shader->set_uniform("inv_tex_size", Vec2f(1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height)));
     shader->set_uniform("z_near", camera.get_near_z());
     shader->set_uniform("z_far", camera.get_far_z());
+    shader->set_uniform("radius_min_px", er.realistic_ssao_radius_min_px);
+    shader->set_uniform("radius_max_px", er.realistic_ssao_radius_max_px);
+    shader->set_uniform("depth_threshold_min", er.realistic_ssao_depth_threshold_min);
+    shader->set_uniform("depth_threshold_max", er.realistic_ssao_depth_threshold_max);
+    shader->set_uniform("ao_intensity", er.realistic_ssao_intensity);
+    shader->set_uniform("falloff_power", er.realistic_ssao_falloff_power);
+    shader->set_uniform("normal_min", er.realistic_ssao_normal_min);
+    shader->set_uniform("normal_max", er.realistic_ssao_normal_max);
+    shader->set_uniform("normal_rejection", er.realistic_ssao_normal_rejection);
+    shader->set_uniform("side_floor", er.realistic_ssao_side_floor);
+    shader->set_uniform("up_floor", er.realistic_ssao_up_floor);
+    shader->set_uniform("up_brightness_boost", er.realistic_ssao_up_brightness_boost);
+    shader->set_uniform("skip_bed_plane", use_depth_plane_bed_mask ? 1 : 0);
+    shader->set_uniform("inverse_view_projection_matrix", (camera.get_projection_matrix() * camera.get_view_matrix()).inverse());
 
     glsafe(::glActiveTexture(GL_TEXTURE0));
     glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
     glsafe(::glActiveTexture(GL_TEXTURE1));
-    glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_depth_texture_id));
+    glsafe(::glBindTexture(GL_TEXTURE_2D, ssao_depth_texture_id));
     m_background.render();
     glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
     glsafe(::glActiveTexture(GL_TEXTURE0));
     glsafe(::glBindTexture(GL_TEXTURE_2D, 0));
     shader->stop_using();
 
-    if (!prev_stencil_test)
+    if (prev_stencil_test)
+        glsafe(::glEnable(GL_STENCIL_TEST));
+    else
         glsafe(::glDisable(GL_STENCIL_TEST));
     glsafe(::glStencilMask(prev_stencil_mask));
     glsafe(::glColorMask(prev_color_mask[0], prev_color_mask[1], prev_color_mask[2], prev_color_mask[3]));

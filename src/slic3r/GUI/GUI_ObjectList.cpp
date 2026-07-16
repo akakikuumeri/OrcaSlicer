@@ -1235,7 +1235,10 @@ void ObjectList::selection_changed()
     fix_cut_selection();
 
     // update object selection on Plater
-    if (!m_prevent_canvas_selection_update)
+    // Loading a project repopulates the object list before the corresponding
+    // GL volume collection is ready. Defer the list-to-canvas synchronization
+    // to the normal post-load refresh in that case.
+    if (!m_prevent_canvas_selection_update && !wxGetApp().plater()->is_loading_project())
         update_selections_on_canvas();
 
     // to update the toolbar and info sizer
