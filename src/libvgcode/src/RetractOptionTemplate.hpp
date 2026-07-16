@@ -12,7 +12,7 @@
 
 namespace libvgcode {
 
-// Instanced option marker authored in normalized layered-drop units.
+// Instanced option marker authored in normalized extrusion-puck units.
 class RetractOptionTemplate
 {
 public:
@@ -38,7 +38,7 @@ private:
         size_t indices_count{ 0 };
     };
 
-    Mesh m_layered_drop;
+    Mesh m_extrusion_puck;
     size_t m_size_in_bytes_gpu{ 0 };
 
     static void upload_mesh(Mesh& mesh, const std::vector<float>& vertices, const std::vector<uint16_t>& indices, size_t& gpu_bytes);

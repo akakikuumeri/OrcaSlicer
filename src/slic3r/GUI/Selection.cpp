@@ -957,12 +957,12 @@ const Selection::InstanceIdxsList& Selection::get_instance_idxs() const
 
 const GLVolume* Selection::get_volume(unsigned int volume_idx) const
 {
-    return (m_valid && (volume_idx < (unsigned int)m_volumes->size())) ? (*m_volumes)[volume_idx] : nullptr;
+    return (m_valid && m_volumes != nullptr && (volume_idx < (unsigned int)m_volumes->size())) ? (*m_volumes)[volume_idx] : nullptr;
 }
 
 GLVolume* Selection::get_volume(unsigned int volume_idx)
 {
-    return (m_valid && (volume_idx < (unsigned int)m_volumes->size())) ? (*m_volumes)[volume_idx] : nullptr;
+    return (m_valid && m_volumes != nullptr && (volume_idx < (unsigned int)m_volumes->size())) ? (*m_volumes)[volume_idx] : nullptr;
 }
 
 const BoundingBoxf3& Selection::get_bounding_box() const

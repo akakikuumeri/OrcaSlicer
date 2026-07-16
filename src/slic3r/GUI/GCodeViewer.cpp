@@ -4176,6 +4176,11 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         }
         rm.size_factor = marker_size;
 
+        bool marker_use_filament_color = rm.use_filament_color;
+        if (imgui.checkbox("Option markers use filament color", marker_use_filament_color))
+            retract_changed = true;
+        rm.use_filament_color = marker_use_filament_color;
+
         imgui.disabled_begin(!er.tight_proxy);
         const bool proxy_debug_changed = ImGui::Checkbox("Inspect proxy and parent chunk under mouse", &m_tight_proxy_debug.enabled);
         imgui.disabled_end();

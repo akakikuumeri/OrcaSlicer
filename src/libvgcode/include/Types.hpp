@@ -243,22 +243,23 @@ struct FrameRenderProfile
 };
 
 //
-// Option marker shape (preview) — applies to all legend markers
-// (retract, unretract, seam, tool change, etc.).
-// LayeredDrop = three plump overlapping ovals capped by a short triangular
-// tip (💩 silhouette). Widest diameter matches the preceding extrusion at the
-// default size. Z/XY scale from the local layer height and preceding line
-// width in the options shader.
+// Option marker shape (preview) — applies to all option markers (retract,
+// unretract, seam, tool change, etc.).
+// ExtrusionPuck is a rounded end-cap 5% wider and 10% taller than the
+// preceding extrusion, topped by a 0.3-layer-height center sprue.
 //
 enum class ERetractMarkerStyle : uint8_t
 {
-    LayeredDrop = 0,
+    ExtrusionPuck = 0,
 };
 
 struct RetractMarkerSettings
 {
-    ERetractMarkerStyle style{ ERetractMarkerStyle::LayeredDrop };
+    ERetractMarkerStyle style{ ERetractMarkerStyle::ExtrusionPuck };
     float size_factor{ 1.0f };
+    // By default all option markers inherit the active filament/tool colour.
+    // Disable to render them with their individual option palette entries.
+    bool use_filament_color{ true };
 };
 
 //

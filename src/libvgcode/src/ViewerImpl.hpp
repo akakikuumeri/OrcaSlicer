@@ -277,7 +277,7 @@ private:
     //
     SegmentTemplate m_segment_template;
     //
-    // The OpenGL element used to represent all option markers (layered drop)
+    // The OpenGL element used to represent all option markers (extrusion puck)
     //
     RetractOptionTemplate m_retract_option_template;
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
@@ -515,6 +515,13 @@ private:
     int m_uni_options_surface_grain_id{ -1 };
     int m_uni_options_surface_grain_scale_id{ -1 };
     int m_uni_options_surface_grain_strength_id{ -1 };
+    int m_uni_options_ambient_id{ -1 };
+    int m_uni_options_diffuse_id{ -1 };
+    int m_uni_options_specular_id{ -1 };
+    int m_uni_options_shininess_id{ -1 };
+    int m_uni_options_backlight_id{ -1 };
+    int m_uni_options_rim_id{ -1 };
+    int m_uni_options_window_reflection_id{ -1 };
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     //
     // Caches for OpenGL uniforms id for cog marker shader 
@@ -718,6 +725,7 @@ private:
     void update_view_full_range();
     void update_color_ranges();
     void update_heights_widths();
+    Color get_marker_color(const PathVertex& vertex) const;
     void render_segments(const Mat4x4& view_matrix, const Mat4x4& projection_matrix, const Vec3& camera_position);
 #ifndef ENABLE_OPENGL_ES
     void render_segments_fast_preview(const Mat4x4& view_matrix, const Mat4x4& projection_matrix, const Vec3& camera_position);

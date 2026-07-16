@@ -338,7 +338,7 @@ static const std::array<Color, size_t(EGCodeExtrusionRole::COUNT)> DEFAULT_EXTRU
 static const std::array<Color, size_t(EOptionType::COUNT)> DEFAULT_OPTIONS_COLORS{ {
     {  56,  72, 155 }, // Travels
     { 255, 255,   0 }, // Wipes
-    { 160,  96,  48 }, // Retractions (turd brown)
+    { 160,  96,  48 }, // Retractions (fallback option palette)
     {  73, 173, 207 }, // Unretractions
     { 230, 230, 230 }, // Seams
     { 193, 190,  99 }, // ToolChanges
@@ -976,6 +976,13 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_options_surface_grain_id           = glGetUniformLocation(m_options_shader_id, "u_surface_grain");
     m_uni_options_surface_grain_scale_id     = glGetUniformLocation(m_options_shader_id, "u_surface_grain_scale_mm");
     m_uni_options_surface_grain_strength_id  = glGetUniformLocation(m_options_shader_id, "u_surface_grain_strength");
+    m_uni_options_ambient_id                 = glGetUniformLocation(m_options_shader_id, "u_ambient");
+    m_uni_options_diffuse_id                 = glGetUniformLocation(m_options_shader_id, "u_diffuse");
+    m_uni_options_specular_id                = glGetUniformLocation(m_options_shader_id, "u_specular");
+    m_uni_options_shininess_id               = glGetUniformLocation(m_options_shader_id, "u_shininess");
+    m_uni_options_backlight_id               = glGetUniformLocation(m_options_shader_id, "u_backlight");
+    m_uni_options_rim_id                     = glGetUniformLocation(m_options_shader_id, "u_rim");
+    m_uni_options_window_reflection_id       = glGetUniformLocation(m_options_shader_id, "u_window_reflection");
     glcheck();
     assert(m_uni_options_view_matrix_id != -1 &&
            m_uni_options_projection_matrix_id != -1 &&
@@ -2401,7 +2408,7 @@ void ViewerImpl::update_colors()
     // care of in update_colors_texture. That is to avoid the need to recalculate
     // the "normal" color on every slider move.
     for (size_t i = 0; i < m_vertices.size(); ++i)
-        m_vertices_colors[i] = encode_color(get_vertex_color(m_vertices[i]));
+        m_vertices_colors[i] = encode_color(get_marker_color(m_vertices[i]));
 
     m_vertices_color_orders.resize(m_vertices_colors.size(), 0.0f);
     std::unordered_map<uint32_t, size_t> first_seen_colors;
@@ -2754,7 +2761,8 @@ void ViewerImpl::set_retract_marker_settings(const RetractMarkerSettings& settin
 {
     m_settings.retract_marker = settings;
     m_settings.retract_marker.size_factor = std::clamp(m_settings.retract_marker.size_factor, 0.25f, 8.0f);
-    m_settings.retract_marker.style = ERetractMarkerStyle::LayeredDrop;
+    m_settings.retract_marker.style = ERetractMarkerStyle::ExtrusionPuck;
+    m_settings.update_colors = true;
 }
 
 void ViewerImpl::set_view_visible_range(Interval::value_type min, Interval::value_type max)
@@ -2890,6 +2898,15 @@ Color ViewerImpl::get_vertex_color(const PathVertex& v) const
     }
 
     return DUMMY_COLOR;
+}
+
+Color ViewerImpl::get_marker_color(const PathVertex& v) const
+{
+    if (v.is_option() && m_settings.retract_marker.use_filament_color &&
+        static_cast<size_t>(v.extruder_id) < m_tool_colors.size())
+        return m_tool_colors[v.extruder_id];
+
+    return get_vertex_color(v);
 }
 
 void ViewerImpl::set_tool_colors(const Palette& colors)
@@ -3922,6 +3939,21 @@ void ViewerImpl::render_options(const Mat4x4& view_matrix, const Mat4x4& project
     glsafe(glUniform1f(m_uni_options_surface_grain_id, m_settings.extrusion_render.surface_grain ? 1.0f : 0.0f));
     glsafe(glUniform1f(m_uni_options_surface_grain_scale_id, m_settings.extrusion_render.surface_grain_scale_mm));
     glsafe(glUniform1f(m_uni_options_surface_grain_strength_id, m_settings.extrusion_render.surface_grain_strength));
+    const auto& er = m_settings.extrusion_render;
+    if (m_uni_options_ambient_id != -1)
+        glsafe(glUniform1f(m_uni_options_ambient_id, er.ambient));
+    if (m_uni_options_diffuse_id != -1)
+        glsafe(glUniform1f(m_uni_options_diffuse_id, er.diffuse));
+    if (m_uni_options_specular_id != -1)
+        glsafe(glUniform1f(m_uni_options_specular_id, er.specular));
+    if (m_uni_options_shininess_id != -1)
+        glsafe(glUniform1f(m_uni_options_shininess_id, er.shininess));
+    if (m_uni_options_backlight_id != -1)
+        glsafe(glUniform1f(m_uni_options_backlight_id, er.backlight));
+    if (m_uni_options_rim_id != -1)
+        glsafe(glUniform1f(m_uni_options_rim_id, er.rim));
+    if (m_uni_options_window_reflection_id != -1)
+        glsafe(glUniform1f(m_uni_options_window_reflection_id, er.window_reflection ? 1.0f : 0.0f));
     glsafe(glUniformMatrix4fv(m_uni_options_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
     glsafe(glUniformMatrix4fv(m_uni_options_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
 

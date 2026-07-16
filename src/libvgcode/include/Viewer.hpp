@@ -130,7 +130,7 @@ public:
     //
     void set_screen_px_per_mm(float px_per_mm);
     //
-    // Option marker appearance (layer cake, size factor).
+    // Option marker appearance (extrusion puck, size factor).
     //
     const RetractMarkerSettings& get_retract_marker_settings() const;
     void set_retract_marker_settings(const RetractMarkerSettings& settings);

@@ -576,8 +576,6 @@ struct RenderOptions
     // Renders via Viewer::render_fast_preview (unshaded-mesh interactive
     // stand-in) instead of the normal SDF raymarch. Desktop only.
     bool  fast_preview       = false;
-    bool  fast_preview_decimated_sdf = false;
-    int   fast_preview_layer_stride = 10;
     // Raymarch Phong terms (see ExtrusionRenderSettings). Defaults mirror the
     // struct defaults ("current ray settings") so existing scenes are unaffected.
     float ambient            = 0.15f;
@@ -634,8 +632,6 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.fast_diffuse       = opts.fast_diffuse;
     er.fast_specular      = opts.fast_specular;
     er.fast_shininess     = opts.fast_shininess;
-    er.fast_preview_decimated_sdf = opts.fast_preview_decimated_sdf;
-    er.fast_preview_layer_stride = opts.fast_preview_layer_stride;
     viewer.set_extrusion_render_settings(er);
     if (viewer.get_extrusion_render_settings().inner_core_depth_guard != opts.inner_core_depth_guard)
         throw std::runtime_error("inner-core depth guard setting was not retained by Viewer");
@@ -776,6 +772,9 @@ inline void render_preview_png(const std::filesystem::path& output_path,
 inline libvgcode::GCodeInputData make_retract_marker_path()
 {
     libvgcode::GCodeInputData data;
+    // Match the active filament to the adjacent external-perimeter bead. This
+    // verifies the default shared-filament colour used by every option marker.
+    data.tools_colors = { { 255, 125, 56 } };
     libvgcode::PathVertex retract = extrude_vertex({ 0.f, 0.f, 0.f });
     retract.type = libvgcode::EMoveType::Retract;
     // Two adjacent options keep the first retract inside the renderer's
@@ -794,12 +793,17 @@ inline void render_retract_marker_preview(const std::filesystem::path& output_pa
                                           int width = 1280, int height = 960)
 {
     const libvgcode::GCodeInputData path = make_retract_marker_path();
-    const libvgcode::Vec3 center = { 0.f, 0.f, 0.05f };
-    const libvgcode::Vec3 eye = { 1.1f, -2.4f, 1.35f };
+    // Orthographic side profile looking along +Y: extrusion sausage in XZ
+    // next to the extrusion-puck marker, for shape critique.
+    const libvgcode::Vec3 center = { -0.55f, 0.f, 0.35f };
+    const libvgcode::Vec3 eye = { -0.55f, -4.f, 0.35f };
     RenderOptions opts;
     opts.width = width;
     opts.height = height;
     opts.show_retractions = true;
+    opts.ortho = true;
+    opts.ortho_half_h = 0.90f;
+    opts.ssao_enabled = true;
     render_preview_png(output_path, path, eye, center, opts);
 }
 
@@ -2604,11 +2608,6 @@ inline void render_benchy_scene_set(const std::filesystem::path& gcode_path,
     opts.visible_layer_first = 0;
     opts.visible_layer_count = 0;
     render_preview_png(output_dir / "benchy_isometric_all_layers.png", path, whole_eye, scene.center, opts);
-
-    RenderOptions decimated = opts;
-    decimated.fast_preview_decimated_sdf = true;
-    decimated.fast_preview_layer_stride = 10;
-    render_preview_png(output_dir / "benchy_isometric_decimated_sdf.png", path, whole_eye, scene.center, decimated);
 
     const char* mode_name = individual_edge_sdf ? "individual-edge SDF" :
         (skinny_chunk_sdf ? "skinny-chunk SDF" : "parent-chunk SDF");

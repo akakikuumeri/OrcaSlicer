@@ -77,29 +77,29 @@ void append_lathe_profile(const std::vector<std::pair<float, float>>& zr, uint16
     }
 }
 
-void build_layered_drop_mesh(std::vector<float>& vertices, std::vector<uint16_t>& indices)
+void build_extrusion_puck_mesh(std::vector<float>& vertices, std::vector<uint16_t>& indices)
 {
-    // A 1.2-layer-height squashed primary sphere followed by two overlapping
-    // onion beads. The widest radius is 0.5, so with the shader's width scale
-    // the primary sphere is exactly one preceding-extrusion width across.
+    // A normal round extrusion end-cap, widened to 1.05x the preceding line
+    // and raised to 1.10x its layer height. Its normalized base begins half a
+    // layer above the path origin so it rests on the preceding bead's crown.
+    // The last 0.30 layer heights form a thin central sprue.
     static const std::vector<std::pair<float, float>> profile{
-        { 0.00f, 0.00f },
-        { 0.10f, 0.28f },
-        { 0.30f, 0.45f },
-        { 0.60f, 0.50f }, // primary squashed sphere equator
-        { 0.90f, 0.45f },
-        { 1.10f, 0.28f },
-        { 1.20f, 0.12f }, // primary sphere top: 1.2 layer heights
-        { 1.27f, 0.24f }, // first onion bead, embedded in the primary
-        { 1.38f, 0.30f },
-        { 1.50f, 0.23f },
-        { 1.58f, 0.12f },
-        { 1.64f, 0.18f }, // second onion bead
-        { 1.73f, 0.20f },
-        { 1.80f, 0.00f }, // total marker height: 1.8 layer heights
+        // Rounded 1.05-width, 1.10-height extrusion puck.
+        { 0.50f, 0.00f },
+        { 0.57f, 0.25f },
+        { 0.70f, 0.39f },
+        { 0.86f, 0.49f },
+        { 1.05f, 0.525f }, // diameter = 1.05x the line width
+        { 1.24f, 0.49f },
+        { 1.40f, 0.39f },
+        { 1.53f, 0.24f },
+        { 1.58f, 0.11f },
+        // Thin conical sprue, 30% of one layer height.
+        { 1.60f, 0.08f },
+        { 1.90f, 0.00f },
     };
 
-    append_lathe_profile(profile, 28, vertices, indices);
+    append_lathe_profile(profile, 32, vertices, indices);
 }
 
 } // namespace
@@ -176,18 +176,18 @@ void RetractOptionTemplate::draw_mesh(const Mesh& mesh, size_t count)
 
 void RetractOptionTemplate::init()
 {
-    if (m_layered_drop.vao_id != 0)
+    if (m_extrusion_puck.vao_id != 0)
         return;
 
     std::vector<float> vertices;
     std::vector<uint16_t> indices;
-    build_layered_drop_mesh(vertices, indices);
-    upload_mesh(m_layered_drop, vertices, indices, m_size_in_bytes_gpu);
+    build_extrusion_puck_mesh(vertices, indices);
+    upload_mesh(m_extrusion_puck, vertices, indices, m_size_in_bytes_gpu);
 }
 
 void RetractOptionTemplate::shutdown()
 {
-    destroy_mesh(m_layered_drop);
+    destroy_mesh(m_extrusion_puck);
     m_size_in_bytes_gpu = 0;
 }
 
@@ -195,7 +195,7 @@ void RetractOptionTemplate::render(ERetractMarkerStyle /*style*/, size_t count)
 {
     if (count == 0)
         return;
-    draw_mesh(m_layered_drop, count);
+    draw_mesh(m_extrusion_puck, count);
 }
 
 } // namespace libvgcode
