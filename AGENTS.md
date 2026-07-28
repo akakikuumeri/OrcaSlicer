@@ -18,7 +18,7 @@ cmake --build . --config %build_type% --target ALL_BUILD -- -m
 ## Windows renderer continuity
 
 The shared Windows renderer checkout is `C:\Users\akaki\projects\OrcaSlicer` on
-`local/tubular-preview`. Its prepared dependency prefix is
+`local/coolpaths` (coolpaths raymarched toolpath preview). Its prepared dependency prefix is
 `deps\build\OrcaSlicer_dep`, and its configured Visual Studio build is `build\`.
 For renderer work, stay in this checkout and reuse that build directory. Do not
 create a new worktree, copy a build tree, or rerun CMake merely to run a test:
