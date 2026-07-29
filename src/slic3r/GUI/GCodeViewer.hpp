@@ -263,7 +263,21 @@ mutable bool m_no_render_path { false };
         unsigned int depth_texture{ 0 };
         int width{ 0 };
         int height{ 0 };
-        // GLsync for the full-quality render currently in flight, or nullptr.
+        // Apple Retina first-pass cache. It reaches a detailed raymarched
+        // image quickly while the full-resolution cache above continues from
+        // a clean bed/depth buffer in the background.
+        unsigned int coarse_framebuffer{ 0 };
+        unsigned int coarse_color_texture{ 0 };
+        unsigned int coarse_depth_texture{ 0 };
+        int coarse_width{ 0 };
+        int coarse_height{ 0 };
+        bool coarse_ready{ false };
+        std::array<float, 32> coarse_camera{};
+        libvgcode::Interval coarse_visible_range{ size_t(-1), size_t(-1) };
+        libvgcode::EViewType coarse_view_type{ libvgcode::EViewType::FeatureType };
+        libvgcode::ExtrusionRenderSettings coarse_settings{};
+        size_t coarse_content_serial{ 0 };
+        // GLsync for the detailed render currently in flight, or nullptr.
         // Stored as void* so this header does not need a GL types include.
         void* fence{ nullptr };
         bool has_camera{ false };
@@ -278,11 +292,20 @@ mutable bool m_no_render_path { false };
         libvgcode::ExtrusionRenderSettings pending_settings{};
         bool pending_stale{ false };
         bool pending_complete{ false };
+        bool pending_coarse{ false };
         // The detailed SDF frame is accumulated exactly into the settled FBO
         // over bounded draws. This keeps Apple GL from queuing one long draw
         // ahead of every later UI paint.
         bool progressive_active{ false };
+        bool progressive_coarse{ false };
         size_t progressive_offset{ 0 };
+        // Apple adapts the amount of geometry submitted between UI paints.
+        // Coarse and Retina passes have different fragment costs, so retain
+        // an independently learned batch size for each.
+        size_t coarse_batch_size{ 2048 };
+        size_t full_batch_size{ 2048 };
+        size_t pending_batch_size{ 0 };
+        std::chrono::steady_clock::time_point batch_submitted{};
         bool has_settled_frame{ false };
         bool fading{ false };
         std::chrono::steady_clock::time_point last_change{};

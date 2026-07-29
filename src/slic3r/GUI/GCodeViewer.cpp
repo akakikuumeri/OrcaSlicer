@@ -1567,6 +1567,12 @@ void GCodeViewer::reset()
         glsafe(::glDeleteTextures(1, &m_interactive_preview.color_texture));
     if (m_interactive_preview.depth_texture != 0)
         glsafe(::glDeleteTextures(1, &m_interactive_preview.depth_texture));
+    if (m_interactive_preview.coarse_framebuffer != 0)
+        glsafe(::glDeleteFramebuffers(1, &m_interactive_preview.coarse_framebuffer));
+    if (m_interactive_preview.coarse_color_texture != 0)
+        glsafe(::glDeleteTextures(1, &m_interactive_preview.coarse_color_texture));
+    if (m_interactive_preview.coarse_depth_texture != 0)
+        glsafe(::glDeleteTextures(1, &m_interactive_preview.coarse_depth_texture));
     m_interactive_preview = {};
     ++m_toolpath_content_serial;
 
@@ -1643,6 +1649,7 @@ void GCodeViewer::render_extrusion_geometry(int canvas_width, int canvas_height)
         m_interactive_preview.has_camera = false;
         m_interactive_preview.settled_shown = false;
         m_interactive_preview.has_settled_frame = false;
+        m_interactive_preview.coarse_ready = false;
         m_interactive_preview.fading = false;
         render_toolpaths();
     }
@@ -2627,30 +2634,33 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         const auto pb = pixel_settings(b);
         return std::memcmp(&pa, &pb, sizeof(pa)) == 0;
     };
-    const auto ensure_settled_fbo = [&]() {
-        if (ip.framebuffer == 0) {
-            glsafe(::glGenFramebuffers(1, &ip.framebuffer));
-            glsafe(::glGenTextures(1, &ip.color_texture));
-            glsafe(::glGenTextures(1, &ip.depth_texture));
+    const auto ensure_cache_fbo = [&](unsigned int& framebuffer, unsigned int& color_texture,
+                                      unsigned int& depth_texture, int& width, int& height,
+                                      int target_width, int target_height, GLint color_filter) {
+        if (framebuffer == 0) {
+            glsafe(::glGenFramebuffers(1, &framebuffer));
+            glsafe(::glGenTextures(1, &color_texture));
+            glsafe(::glGenTextures(1, &depth_texture));
         }
-        if (ip.width != canvas_width || ip.height != canvas_height) {
+        const bool resized = width != target_width || height != target_height;
+        if (resized) {
             GLint draw_fbo = 0;
             GLint read_fbo = 0;
             GLint texture_2d = 0;
             glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
             glsafe(::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo));
             glsafe(::glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture_2d));
-            glsafe(::glBindTexture(GL_TEXTURE_2D, ip.color_texture));
-            glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, canvas_width, canvas_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
+            glsafe(::glBindTexture(GL_TEXTURE_2D, color_texture));
+            glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, target_width, target_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
+            glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, color_filter));
+            glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, color_filter));
+            glsafe(::glBindTexture(GL_TEXTURE_2D, depth_texture));
+            glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, target_width, target_height, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr));
             glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
             glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
-            glsafe(::glBindTexture(GL_TEXTURE_2D, ip.depth_texture));
-            glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, canvas_width, canvas_height, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr));
-            glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
-            glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
-            glsafe(::glBindFramebuffer(GL_FRAMEBUFFER, ip.framebuffer));
-            glsafe(::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ip.color_texture, 0));
-            glsafe(::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, ip.depth_texture, 0));
+            glsafe(::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer));
+            glsafe(::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color_texture, 0));
+            glsafe(::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth_texture, 0));
             assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
             // GL_FRAMEBUFFER binds both the read and draw targets. Leaving the
             // newly created cache bound makes every later Preview draw land in
@@ -2658,37 +2668,85 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
             glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
             glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo));
             glsafe(::glBindTexture(GL_TEXTURE_2D, texture_2d));
-            ip.width = canvas_width;
-            ip.height = canvas_height;
-            ip.settled_shown = false;
-            ip.has_settled_frame = false;
-            ip.fading = false;
-            ip.progressive_active = false;
-            ip.progressive_offset = 0;
+            width = target_width;
+            height = target_height;
         }
+        return resized;
     };
-    const auto blit_settled_to_main = [&]() {
+#if defined(__APPLE__)
+    const int coarse_width = std::max(1, (canvas_width + 1) / 2);
+    const int coarse_height = std::max(1, (canvas_height + 1) / 2);
+    // A coarse pass repeats all fixed setup and depth-prepass work before the
+    // full Retina render. In real app scenes that extra pass delayed the final
+    // frame while exposing an incomplete mixture of vanilla and detailed
+    // geometry, so keep the proven full-resolution progressive path.
+    constexpr bool USE_COARSE_REFINEMENT = false;
+#else
+    const int coarse_width = canvas_width;
+    const int coarse_height = canvas_height;
+    constexpr bool USE_COARSE_REFINEMENT = false;
+#endif
+    const bool full_resized = ensure_cache_fbo(ip.framebuffer, ip.color_texture, ip.depth_texture,
+                                               ip.width, ip.height, canvas_width, canvas_height, GL_NEAREST);
+    const bool coarse_resized = USE_COARSE_REFINEMENT &&
+        ensure_cache_fbo(ip.coarse_framebuffer, ip.coarse_color_texture, ip.coarse_depth_texture,
+                         ip.coarse_width, ip.coarse_height, coarse_width, coarse_height, GL_LINEAR);
+    if (full_resized || coarse_resized) {
+        ip.coarse_ready = false;
+        ip.settled_shown = false;
+        ip.has_settled_frame = false;
+        ip.fading = false;
+        ip.progressive_active = false;
+        ip.progressive_coarse = false;
+        ip.progressive_offset = 0;
+    }
+    const auto blit_cache_to_main = [&](unsigned int framebuffer, int width, int height,
+                                        unsigned int depth_texture, bool coarse) {
         GLint draw_fbo = 0;
         GLint read_fbo = 0;
         glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
         glsafe(::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo));
-        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, ip.framebuffer));
+        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer));
         glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
-        glsafe(::glBlitFramebuffer(0, 0, ip.width, ip.height, 0, 0, canvas_width, canvas_height,
-                                   GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+        if (coarse) {
+            glsafe(::glBlitFramebuffer(0, 0, width, height, 0, 0, canvas_width, canvas_height,
+                                       GL_COLOR_BUFFER_BIT, GL_LINEAR));
+            glsafe(::glBlitFramebuffer(0, 0, width, height, 0, 0, canvas_width, canvas_height,
+                                       GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+        } else {
+            glsafe(::glBlitFramebuffer(0, 0, width, height, 0, 0, canvas_width, canvas_height,
+                                       GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+        }
         glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo));
-        m_toolpath_ssao_depth_texture_this_frame = ip.depth_texture;
+        if (!coarse)
+            m_toolpath_ssao_depth_texture_this_frame = depth_texture;
     };
-    const auto copy_main_base_to_settled = [&]() {
-        ensure_settled_fbo();
+    const auto copy_main_base_to_cache = [&](unsigned int framebuffer, int width, int height) {
         GLint draw_fbo = 0;
         GLint read_fbo = 0;
         glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
         glsafe(::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo));
         glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
-        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ip.framebuffer));
-        glsafe(::glBlitFramebuffer(0, 0, canvas_width, canvas_height, 0, 0, ip.width, ip.height,
-                                   GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+        const bool scaled = width != canvas_width || height != canvas_height;
+        if (scaled) {
+            // A multisampled wxGLCanvas may only resolve into an equally sized
+            // single-sample target. Resolve into the Retina cache first, then
+            // downsample that cache into the coarse FBO.
+            glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ip.framebuffer));
+            glsafe(::glBlitFramebuffer(0, 0, canvas_width, canvas_height,
+                                       0, 0, canvas_width, canvas_height,
+                                       GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+            glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, ip.framebuffer));
+            glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer));
+            glsafe(::glBlitFramebuffer(0, 0, canvas_width, canvas_height, 0, 0, width, height,
+                                       GL_COLOR_BUFFER_BIT, GL_LINEAR));
+            glsafe(::glBlitFramebuffer(0, 0, canvas_width, canvas_height, 0, 0, width, height,
+                                       GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+        } else {
+            glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer));
+            glsafe(::glBlitFramebuffer(0, 0, canvas_width, canvas_height, 0, 0, width, height,
+                                       GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+        }
         glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
         glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo));
     };
@@ -2730,12 +2788,14 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         !settings_match(ip.observed_settings, er);
     if (camera_moved || content_changed || navigating) {
         ip.last_change = now;
+        ip.coarse_ready = false;
         ip.settled_shown = false;
         ip.fading = false;
         if (ip.fence != nullptr) {
             ip.pending_stale = true;
         } else {
             ip.progressive_active = false;
+            ip.progressive_coarse = false;
             ip.progressive_offset = 0;
         }
     }
@@ -2755,23 +2815,76 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
                 ip.pending_content_serial == m_toolpath_content_serial &&
                 ip.pending_visible_range == visible_range && ip.pending_view_type == view_type &&
                 settings_match(ip.pending_settings, er);
+#if defined(__APPLE__)
+            if (valid && !ip.pending_complete) {
+                // Fence completion is observed at the next GUI paint, so this
+                // is intentionally a responsiveness measurement rather than
+                // a precise GPU timer. Keep batches near one 60 Hz frame and
+                // learn coarse/full costs independently.
+                constexpr size_t MAX_BATCH_SIZE = 8192;
+                constexpr float SHRINK_ABOVE_MS = 25.0f;
+                constexpr float GROW_BELOW_MS = 20.0f;
+                const float batch_ms = std::chrono::duration<float, std::milli>(
+                    now - ip.batch_submitted).count();
+                size_t& batch_size = ip.pending_coarse ? ip.coarse_batch_size : ip.full_batch_size;
+                // Every call repeats fixed setup and the conservative inner
+                // depth prepass. Going below the original proven-safe batch
+                // size increases both total latency and the number of UI
+                // frames needed to finish; the coarse pass can safely use a
+                // larger floor because it shades one quarter as many pixels.
+                const size_t min_batch_size = ip.pending_coarse ? 4096 : 2048;
+                const size_t previous_size = batch_size;
+                if (batch_ms > SHRINK_ABOVE_MS && batch_size > min_batch_size) {
+                    batch_size = std::max(min_batch_size, batch_size * 3 / 4);
+                } else if (batch_ms < GROW_BELOW_MS && batch_size < MAX_BATCH_SIZE) {
+                    batch_size = std::min(MAX_BATCH_SIZE,
+                        batch_size + std::max<size_t>(256, batch_size / 8));
+                }
+                if (trace_this_call && batch_size != previous_size) {
+                    BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] adaptive_batch pass="
+                                            << (ip.pending_coarse ? "coarse" : "full")
+                                            << " submitted=" << ip.pending_batch_size
+                                            << " observed_ms=" << batch_ms
+                                            << " next=" << batch_size;
+                }
+            }
+#endif
+            if (valid && ip.pending_coarse) {
+                // The coarse cache starts as a copy of the vanilla preview,
+                // so it is safe and useful to present after the first detailed
+                // batch. Later batches progressively replace the remaining
+                // vanilla geometry instead of hiding all raytracing until the
+                // complete coarse pass has finished.
+                ip.coarse_ready = true;
+                ip.coarse_camera = ip.pending_camera;
+                ip.coarse_visible_range = ip.pending_visible_range;
+                ip.coarse_view_type = ip.pending_view_type;
+                ip.coarse_settings = ip.pending_settings;
+                ip.coarse_content_serial = ip.pending_content_serial;
+            }
             if (valid && ip.pending_complete) {
-                ip.has_settled_frame = true;
-                ip.settled_camera = ip.pending_camera;
-                ip.settled_visible_range = ip.pending_visible_range;
-                ip.settled_view_type = ip.pending_view_type;
-                ip.settled_settings = ip.pending_settings;
-                ip.settled_content_serial = ip.pending_content_serial;
-                if (er.fast_preview_fade_ms <= 0.0f) {
-                    ip.settled_shown = true;
-                } else {
-                    ip.fading = true;
-                    ip.fade_started = now;
+                if (!ip.pending_coarse) {
+                    ip.has_settled_frame = true;
+                    ip.settled_camera = ip.pending_camera;
+                    ip.settled_visible_range = ip.pending_visible_range;
+                    ip.settled_view_type = ip.pending_view_type;
+                    ip.settled_settings = ip.pending_settings;
+                    ip.settled_content_serial = ip.pending_content_serial;
+                    if (er.fast_preview_fade_ms <= 0.0f) {
+                        ip.settled_shown = true;
+                    } else {
+                        ip.fading = true;
+                        ip.fade_started = now;
+                    }
                 }
                 ip.progressive_active = false;
+                ip.progressive_coarse = false;
                 ip.progressive_offset = 0;
             } else if (!valid) {
+                if (ip.pending_coarse)
+                    ip.coarse_ready = false;
                 ip.progressive_active = false;
+                ip.progressive_coarse = false;
                 ip.progressive_offset = 0;
             }
             glsafe(::glDeleteSync(fence));
@@ -2786,9 +2899,24 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         camera_matches(ip.settled_camera) && ip.settled_visible_range == visible_range &&
         ip.settled_view_type == view_type && ip.settled_content_serial == m_toolpath_content_serial &&
         settings_match(ip.settled_settings, er);
+    const bool coarse_cache_valid = USE_COARSE_REFINEMENT && !navigating && !debug_proxy_view &&
+        ip.coarse_ready && ip.coarse_framebuffer != 0 &&
+        ip.coarse_width == coarse_width && ip.coarse_height == coarse_height &&
+        camera_matches(ip.coarse_camera) && ip.coarse_visible_range == visible_range &&
+        ip.coarse_view_type == view_type && ip.coarse_content_serial == m_toolpath_content_serial &&
+        settings_match(ip.coarse_settings, er);
+    const auto render_best_available_frame = [&]() {
+        if (coarse_cache_valid) {
+            blit_cache_to_main(ip.coarse_framebuffer, ip.coarse_width, ip.coarse_height,
+                               ip.coarse_depth_texture, true);
+        } else {
+            render_interaction_frame();
+        }
+        m_toolpath_fast_frame_this_frame = true;
+    };
     if (cache_valid) {
         trace_path("settled_cache");
-        blit_settled_to_main();
+        blit_cache_to_main(ip.framebuffer, ip.width, ip.height, ip.depth_texture, false);
         return;
     }
 
@@ -2812,14 +2940,13 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         const float alpha = fade_ms > 0.0f ? std::clamp(elapsed_ms / fade_ms, 0.0f, 1.0f) : 1.0f;
         if (alpha >= 1.0f) {
             trace_path("fade_complete");
-            blit_settled_to_main();
+            blit_cache_to_main(ip.framebuffer, ip.width, ip.height, ip.depth_texture, false);
             ip.fading = false;
             ip.settled_shown = true;
             return;
         }
 
-        render_interaction_frame();
-        m_toolpath_fast_frame_this_frame = true;
+        render_best_available_frame();
         const ImVec2 display_size = ImGui::GetIO().DisplaySize;
         ImGui::GetBackgroundDrawList()->AddImage(
             (ImTextureID)(intptr_t)ip.color_texture,
@@ -2835,36 +2962,52 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
     const float quiet_ms = std::chrono::duration<float, std::milli>(now - ip.last_change).count();
     const bool launch_refinement = fence == nullptr && quiet_ms >= er.fast_preview_debounce_ms;
     if (launch_refinement && !ip.progressive_active) {
-        trace_path("start_progressive_raytrace");
-        copy_main_base_to_settled();
+        ip.progressive_coarse = USE_COARSE_REFINEMENT && !coarse_cache_valid;
+        if (ip.progressive_coarse)
+            ip.coarse_batch_size = std::max<size_t>(ip.coarse_batch_size, 4096);
+        else
+            ip.full_batch_size = std::max<size_t>(ip.full_batch_size, 2048);
+        trace_path(ip.progressive_coarse ? "start_coarse_raytrace" : "start_full_raytrace");
+        if (ip.progressive_coarse) {
+            copy_main_base_to_cache(ip.coarse_framebuffer, ip.coarse_width, ip.coarse_height);
+        } else {
+            copy_main_base_to_cache(ip.framebuffer, ip.width, ip.height);
+        }
         ip.progressive_active = true;
         ip.progressive_offset = 0;
     } else {
-        trace_path(launch_refinement ? "continue_progressive_raytrace" : "fast_mesh");
+        trace_path(launch_refinement ?
+            (ip.progressive_coarse ? "continue_coarse_raytrace" : "continue_full_raytrace") :
+            (coarse_cache_valid ? "coarse_cache" : "fast_mesh"));
     }
 
-    render_interaction_frame();
-    m_toolpath_fast_frame_this_frame = true;
+    render_best_available_frame();
 
     if (launch_refinement) {
+        const unsigned int target_framebuffer = ip.progressive_coarse ? ip.coarse_framebuffer : ip.framebuffer;
+        const int target_width = ip.progressive_coarse ? ip.coarse_width : ip.width;
+        const int target_height = ip.progressive_coarse ? ip.coarse_height : ip.height;
         GLint draw_fbo = 0;
         GLint read_fbo = 0;
         GLint viewport[4] = { 0, 0, canvas_width, canvas_height };
         glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
         glsafe(::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo));
         glsafe(::glGetIntegerv(GL_VIEWPORT, viewport));
-        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ip.framebuffer));
-        glsafe(::glViewport(0, 0, canvas_width, canvas_height));
+        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target_framebuffer));
+        glsafe(::glViewport(0, 0, target_width, target_height));
 #if defined(__APPLE__)
-        constexpr size_t PROGRESSIVE_BATCH_SIZE = 2048;
+        const size_t progressive_batch_size =
+            ip.progressive_coarse ? ip.coarse_batch_size : ip.full_batch_size;
 #else
-        constexpr size_t PROGRESSIVE_BATCH_SIZE = std::numeric_limits<size_t>::max();
+        constexpr size_t progressive_batch_size = std::numeric_limits<size_t>::max();
 #endif
         const libvgcode::ProgressiveRenderResult progress = m_viewer.render_progressive(
             libvgcode::convert(view), libvgcode::convert(projection),
-            ip.progressive_offset, PROGRESSIVE_BATCH_SIZE);
+            ip.progressive_offset, progressive_batch_size);
         ip.progressive_offset = progress.next_offset;
         ip.pending_complete = progress.complete;
+        ip.pending_coarse = ip.progressive_coarse;
+        ip.pending_batch_size = progressive_batch_size;
         glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
         glsafe(::glViewport(viewport[0], viewport[1], viewport[2], viewport[3]));
         glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo));
@@ -2876,6 +3019,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         ip.pending_view_type = view_type;
         ip.pending_settings = er;
         ip.pending_stale = false;
+        ip.batch_submitted = std::chrono::steady_clock::now();
     }
 
     if (canvas != nullptr) {
@@ -4462,6 +4606,7 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             if (std::memcmp(&old_sdf, &new_sdf, sizeof(old_sdf)) != 0) {
                 ++m_toolpath_content_serial;
                 m_interactive_preview.settled_shown = false;
+                m_interactive_preview.coarse_ready = false;
                 m_interactive_preview.fading = false;
                 if (m_interactive_preview.fence != nullptr) {
                     glsafe(::glDeleteSync(static_cast<GLsync>(m_interactive_preview.fence)));

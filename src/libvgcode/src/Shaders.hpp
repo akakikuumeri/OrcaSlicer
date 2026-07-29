@@ -1135,11 +1135,12 @@ static const char* Segments_Fragment_Shader =
 "  // A single Newton correction is enough after the 7-step binary refine.\n"
 "  // A second pass costs five more polyline-SDF evaluations (distance plus\n"
 "  // tetrahedral normal) per visible pixel for sub-epsilon movement.\n"
+"  vec3 N = vec3(0.0);\n"
 "  for (int s = 0; s < 1; ++s) {\n"
 "    vec3 p = ro + rd * hit_t;\n"
 "    float d = eval_sdf(p, lod);\n"
-"    vec3 Ns = sdf_normal(p, lod);\n"
-"    float g = dot(Ns, rd);\n"
+"    N = sdf_normal(p, lod);\n"
+"    float g = dot(N, rd);\n"
 "    if (abs(g) < 1e-4)\n"
 "      break;\n"
 "    hit_t += clamp(-d / g, -4.0 * eps, 4.0 * eps);\n"
@@ -1151,7 +1152,9 @@ static const char* Segments_Fragment_Shader =
 "    fragment_color = vec4(v_color_base, 1.0);\n"
 "    return;\n"
 "  }\n"
-"  vec3 N = sdf_normal(world_pos, lod);\n"
+"  // The correction above moves at most four epsilon along the same ray.\n"
+"  // Reuse its surface normal for shading instead of paying for another four\n"
+"  // identical polyline-SDF samples at the corrected point.\n"
 "  if (dot(N, -rd) < 0.0)\n"
 "    N = -N;\n"
 "  N = grain_normal(world_pos, N);\n"
@@ -1434,4 +1437,3 @@ static const char* Tool_Marker_Fragment_Shader =
 } // namespace libvgcode
 
 #endif // VGCODE_SHADERS_HPP
-
