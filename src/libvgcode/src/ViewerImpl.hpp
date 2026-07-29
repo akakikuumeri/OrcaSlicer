@@ -71,6 +71,9 @@ public:
     // Render the toolpaths
     //
     void render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
+    ProgressiveRenderResult render_progressive(const Mat4x4& view_matrix,
+                                               const Mat4x4& projection_matrix,
+                                               size_t offset, size_t max_instances);
     // Cheap stand-in for render(): draws only the conservative inner-core
     // diamond mesh, shaded, and skips the SDF raymarch entirely. Intended
     // for camera-drag frames where the full result can't keep up; see
@@ -726,7 +729,8 @@ private:
     void update_color_ranges();
     void update_heights_widths();
     Color get_marker_color(const PathVertex& vertex) const;
-    void render_segments(const Mat4x4& view_matrix, const Mat4x4& projection_matrix, const Vec3& camera_position);
+    ProgressiveRenderResult render_segments(const Mat4x4& view_matrix, const Mat4x4& projection_matrix,
+                                            const Vec3& camera_position, size_t offset, size_t max_instances);
 #ifndef ENABLE_OPENGL_ES
     void render_segments_fast_preview(const Mat4x4& view_matrix, const Mat4x4& projection_matrix, const Vec3& camera_position);
     void render_proxy_wireframe_overlays(const Mat4x4& view_matrix, const Mat4x4& projection_matrix,

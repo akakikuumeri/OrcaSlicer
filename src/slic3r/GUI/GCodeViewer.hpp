@@ -277,6 +277,12 @@ mutable bool m_no_render_path { false };
         libvgcode::EViewType pending_view_type{ libvgcode::EViewType::FeatureType };
         libvgcode::ExtrusionRenderSettings pending_settings{};
         bool pending_stale{ false };
+        bool pending_complete{ false };
+        // The detailed SDF frame is accumulated exactly into the settled FBO
+        // over bounded draws. This keeps Apple GL from queuing one long draw
+        // ahead of every later UI paint.
+        bool progressive_active{ false };
+        size_t progressive_offset{ 0 };
         bool has_settled_frame{ false };
         bool fading{ false };
         std::chrono::steady_clock::time_point last_change{};
@@ -466,4 +472,3 @@ private:
 } // namespace Slic3r
 
 #endif // slic3r_GCodeViewer_hpp_
-

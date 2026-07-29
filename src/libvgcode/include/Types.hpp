@@ -242,6 +242,15 @@ struct FrameRenderProfile
     std::vector<FrameRenderBucketProfile> buckets;
 };
 
+// Progress returned by an exact detailed render accumulated over multiple
+// calls into the same framebuffer.
+struct ProgressiveRenderResult
+{
+    size_t next_offset{ 0 };
+    size_t total_count{ 0 };
+    bool complete{ true };
+};
+
 //
 // Option marker shape (preview) — applies to all option markers (retract,
 // unretract, seam, tool change, etc.).

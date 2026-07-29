@@ -46,6 +46,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstring>
+#include <limits>
 
 
 namespace Slic3r {
@@ -2633,6 +2634,12 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
             glsafe(::glGenTextures(1, &ip.depth_texture));
         }
         if (ip.width != canvas_width || ip.height != canvas_height) {
+            GLint draw_fbo = 0;
+            GLint read_fbo = 0;
+            GLint texture_2d = 0;
+            glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
+            glsafe(::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo));
+            glsafe(::glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture_2d));
             glsafe(::glBindTexture(GL_TEXTURE_2D, ip.color_texture));
             glsafe(::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, canvas_width, canvas_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
             glsafe(::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
@@ -2645,21 +2652,31 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
             glsafe(::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ip.color_texture, 0));
             glsafe(::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, ip.depth_texture, 0));
             assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+            // GL_FRAMEBUFFER binds both the read and draw targets. Leaving the
+            // newly created cache bound makes every later Preview draw land in
+            // this hidden FBO, so the macOS window appears permanently frozen.
+            glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
+            glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo));
+            glsafe(::glBindTexture(GL_TEXTURE_2D, texture_2d));
             ip.width = canvas_width;
             ip.height = canvas_height;
             ip.settled_shown = false;
             ip.has_settled_frame = false;
             ip.fading = false;
+            ip.progressive_active = false;
+            ip.progressive_offset = 0;
         }
     };
     const auto blit_settled_to_main = [&]() {
         GLint draw_fbo = 0;
+        GLint read_fbo = 0;
         glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
+        glsafe(::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo));
         glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, ip.framebuffer));
         glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
         glsafe(::glBlitFramebuffer(0, 0, ip.width, ip.height, 0, 0, canvas_width, canvas_height,
                                    GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
-        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
+        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo));
         m_toolpath_ssao_depth_texture_this_frame = ip.depth_texture;
     };
     const auto copy_main_base_to_settled = [&]() {
@@ -2670,26 +2687,10 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         glsafe(::glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo));
         glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
         glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ip.framebuffer));
-        glsafe(::glBlitFramebuffer(0, 0, canvas_width, canvas_height, 0, 0, canvas_width, canvas_height,
+        glsafe(::glBlitFramebuffer(0, 0, canvas_width, canvas_height, 0, 0, ip.width, ip.height,
                                    GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
         glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
         glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo));
-    };
-    const auto capture_main_to_settled = [&]() {
-        ensure_settled_fbo();
-        GLint draw_fbo = 0;
-        glsafe(::glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo));
-        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
-        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ip.framebuffer));
-        glsafe(::glBlitFramebuffer(0, 0, canvas_width, canvas_height, 0, 0, canvas_width, canvas_height,
-                                   GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
-        glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
-        glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, draw_fbo));
-        // The SSAO post-pass must sample the same depth we just cached. The
-        // window framebuffer's depth can be stale after an off-screen blit,
-        // which otherwise makes a newly settled SDF frame appear to have no
-        // occlusion until a later cache hit.
-        m_toolpath_ssao_depth_texture_this_frame = ip.depth_texture;
     };
     const libvgcode::Interval visible_range = m_viewer.get_view_visible_range();
     const libvgcode::EViewType view_type = m_viewer.get_view_type();
@@ -2727,12 +2728,16 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         ip.observed_visible_range != visible_range || ip.observed_view_type != view_type ||
         ip.observed_content_serial != m_toolpath_content_serial ||
         !settings_match(ip.observed_settings, er);
-    if (camera_moved || content_changed) {
+    if (camera_moved || content_changed || navigating) {
         ip.last_change = now;
         ip.settled_shown = false;
         ip.fading = false;
-        if (ip.fence != nullptr)
+        if (ip.fence != nullptr) {
             ip.pending_stale = true;
+        } else {
+            ip.progressive_active = false;
+            ip.progressive_offset = 0;
+        }
     }
     ip.has_camera = true;
     ip.camera = cam;
@@ -2750,7 +2755,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
                 ip.pending_content_serial == m_toolpath_content_serial &&
                 ip.pending_visible_range == visible_range && ip.pending_view_type == view_type &&
                 settings_match(ip.pending_settings, er);
-            if (valid) {
+            if (valid && ip.pending_complete) {
                 ip.has_settled_frame = true;
                 ip.settled_camera = ip.pending_camera;
                 ip.settled_visible_range = ip.pending_visible_range;
@@ -2763,6 +2768,11 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
                     ip.fading = true;
                     ip.fade_started = now;
                 }
+                ip.progressive_active = false;
+                ip.progressive_offset = 0;
+            } else if (!valid) {
+                ip.progressive_active = false;
+                ip.progressive_offset = 0;
             }
             glsafe(::glDeleteSync(fence));
             ip.fence = nullptr;
@@ -2771,7 +2781,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         }
     }
 
-    const bool cache_valid = !debug_proxy_view && ip.settled_shown && ip.framebuffer != 0 &&
+    const bool cache_valid = !navigating && !debug_proxy_view && ip.settled_shown && ip.framebuffer != 0 &&
         ip.width == canvas_width && ip.height == canvas_height &&
         camera_matches(ip.settled_camera) && ip.settled_visible_range == visible_range &&
         ip.settled_view_type == view_type && ip.settled_content_serial == m_toolpath_content_serial &&
@@ -2782,25 +2792,13 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         return;
     }
 
-    // Keep the first Preview paint synchronous. After that, every invalidated
-    // scene stays on the exact vanilla tube until the debounce expires.
-    // The first frame after loading new G-code must not be classified as a
-    // camera-drag frame. During a tab switch wx can briefly retain the old
-    // mouse/wheel navigation state; using the mesh fallback here leaves the
-    // freshly opened Preview on the vanilla tube until a later refinement.
-    if (!ip.has_settled_frame && fence == nullptr && !debug_proxy_view) {
-        trace_path("first_synchronous_raytrace");
-        render_toolpaths();
-        capture_main_to_settled();
-        ip.has_settled_frame = true;
-        ip.settled_shown = true;
-        ip.settled_camera = cam;
-        ip.settled_visible_range = visible_range;
-        ip.settled_view_type = view_type;
-        ip.settled_settings = er;
-        ip.settled_content_serial = m_toolpath_content_serial;
-        return;
-    }
+    // Never block the UI thread on a synchronous full-scene raymarch. The
+    // first paint (and every later invalidated camera/content change) stays on
+    // the vanilla tube until the debounce expires and a background refinement
+    // fence completes. A sync first frame used to freeze Preview on macOS
+    // Retina after slicing.
+    if (!ip.has_settled_frame)
+        trace_path("awaiting_first_refinement");
 
     if (debug_proxy_view) {
         trace_path("debug_live_raytrace");
@@ -2836,11 +2834,13 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
 
     const float quiet_ms = std::chrono::duration<float, std::milli>(now - ip.last_change).count();
     const bool launch_refinement = fence == nullptr && quiet_ms >= er.fast_preview_debounce_ms;
-    if (launch_refinement) {
-        trace_path("launch_background_raytrace");
+    if (launch_refinement && !ip.progressive_active) {
+        trace_path("start_progressive_raytrace");
         copy_main_base_to_settled();
+        ip.progressive_active = true;
+        ip.progressive_offset = 0;
     } else {
-        trace_path("fast_mesh");
+        trace_path(launch_refinement ? "continue_progressive_raytrace" : "fast_mesh");
     }
 
     render_interaction_frame();
@@ -2855,7 +2855,16 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         glsafe(::glGetIntegerv(GL_VIEWPORT, viewport));
         glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ip.framebuffer));
         glsafe(::glViewport(0, 0, canvas_width, canvas_height));
-        render_toolpaths();
+#if defined(__APPLE__)
+        constexpr size_t PROGRESSIVE_BATCH_SIZE = 2048;
+#else
+        constexpr size_t PROGRESSIVE_BATCH_SIZE = std::numeric_limits<size_t>::max();
+#endif
+        const libvgcode::ProgressiveRenderResult progress = m_viewer.render_progressive(
+            libvgcode::convert(view), libvgcode::convert(projection),
+            ip.progressive_offset, PROGRESSIVE_BATCH_SIZE);
+        ip.progressive_offset = progress.next_offset;
+        ip.pending_complete = progress.complete;
         glsafe(::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo));
         glsafe(::glViewport(viewport[0], viewport[1], viewport[2], viewport[3]));
         glsafe(::glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo));
@@ -5677,4 +5686,3 @@ void GCodeViewer::render_slider(int canvas_width, int canvas_height) {
 
 } // namespace GUI
 } // namespace Slic3r
-

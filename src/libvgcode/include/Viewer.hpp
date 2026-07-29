@@ -60,6 +60,12 @@ public:
     // using the given camera matrices.
     //
     void render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix);
+    // Accumulate at most max_instances of the detailed render into the
+    // currently bound framebuffer. The caller must preserve that framebuffer
+    // between calls and restart at offset zero after camera/content changes.
+    ProgressiveRenderResult render_progressive(const Mat4x4& view_matrix,
+                                               const Mat4x4& projection_matrix,
+                                               size_t offset, size_t max_instances);
     //
     // Cheap stand-in for render(): draws only the conservative inner-core
     // diamond mesh, shaded, skipping the SDF raymarch entirely. Desktop only.

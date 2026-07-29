@@ -2451,7 +2451,7 @@ void ViewerImpl::render(const Mat4x4& view_matrix, const Mat4x4& projection_matr
 
     const Mat4x4 inv_view_matrix = inverse(view_matrix);
     const Vec3 camera_position = { inv_view_matrix[12], inv_view_matrix[13], inv_view_matrix[14] };
-    render_segments(view_matrix, projection_matrix, camera_position);
+    render_segments(view_matrix, projection_matrix, camera_position, 0, std::numeric_limits<size_t>::max());
 
     const auto options_begin = std::chrono::steady_clock::now();
 #ifndef ENABLE_OPENGL_ES
@@ -2484,6 +2484,33 @@ void ViewerImpl::render(const Mat4x4& view_matrix, const Mat4x4& projection_matr
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
 }
 
+ProgressiveRenderResult ViewerImpl::render_progressive(const Mat4x4& view_matrix,
+                                                       const Mat4x4& projection_matrix,
+                                                       size_t offset, size_t max_instances)
+{
+    if (m_settings.update_view_full_range)
+        update_view_full_range();
+    if (m_settings.update_enabled_entities)
+        update_enabled_entities();
+    if (m_settings.update_colors)
+        update_colors();
+
+    const Mat4x4 inv_view_matrix = inverse(view_matrix);
+    const Vec3 camera_position = { inv_view_matrix[12], inv_view_matrix[13], inv_view_matrix[14] };
+    const ProgressiveRenderResult result =
+        render_segments(view_matrix, projection_matrix, camera_position, offset, std::max<size_t>(1, max_instances));
+    if (result.complete) {
+        render_options(view_matrix, projection_matrix);
+#if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
+        if (m_settings.options_visibility[size_t(EOptionType::ToolMarker)])
+            render_tool_marker(view_matrix, projection_matrix);
+        if (m_settings.options_visibility[size_t(EOptionType::CenterOfGravity)])
+            render_cog_marker(view_matrix, projection_matrix);
+#endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
+    }
+    return result;
+}
+
 void ViewerImpl::render_fast_preview(const Mat4x4& view_matrix, const Mat4x4& projection_matrix)
 {
 #ifndef ENABLE_OPENGL_ES
@@ -2500,7 +2527,7 @@ void ViewerImpl::render_fast_preview(const Mat4x4& view_matrix, const Mat4x4& pr
     // do not produce a vanilla edge stream. Fall back to the settled SDF
     // renderer instead of presenting a blank or stale fast-preview buffer.
     if (m_vanilla_tube_shader_id == 0 || (m_tight_proxy_count == 0 && m_vanilla_segments_count == 0))
-        render_segments(view_matrix, projection_matrix, camera_position);
+        render_segments(view_matrix, projection_matrix, camera_position, 0, std::numeric_limits<size_t>::max());
     else
         render_segments_fast_preview(view_matrix, projection_matrix, camera_position);
     render_options(view_matrix, projection_matrix);
@@ -3274,17 +3301,19 @@ void ViewerImpl::update_heights_widths()
 #endif // ENABLE_OPENGL_ES
 }
 
-void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projection_matrix, const Vec3& camera_position)
+ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projection_matrix,
+                                                    const Vec3& camera_position, size_t first_instance,
+                                                    size_t max_instances)
 {
     if (m_segments_shader_id == 0)
-        return;
+        return {};
 
 #ifdef ENABLE_OPENGL_ES
     if (m_texture_data.get_enabled_segments_count() == 0)
 #else
     if (m_enabled_segments_count == 0)
 #endif // ENABLE_OPENGL_ES
-        return;
+        return {};
 
     const auto setup_begin = std::chrono::steady_clock::now();
     int curr_active_texture = 0;
@@ -3384,6 +3413,8 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
         glsafe(glBindTexture(GL_TEXTURE_2D, id));
         m_segment_template.render(count);
     }
+    const ProgressiveRenderResult result{ m_texture_data.get_enabled_segments_count(),
+                                          m_texture_data.get_enabled_segments_count(), true };
 #else
     std::array<int, 5> curr_bound_texture = { 0, 0, 0, 0, 0 };
     for (int i = 0; i < static_cast<int>(curr_bound_texture.size()); ++i) {
@@ -3444,6 +3475,11 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     const size_t bucket_count = one_pass_skinny_chunks ? (m_enabled_segments_count == 0 ? 0u : 1u) :
         (use_tight_proxy ? m_tight_proxy_bucket_offsets.size() - 1 :
         (m_enabled_segments_count + DEPTH_GUARD_BUCKET_SIZE - 1) / DEPTH_GUARD_BUCKET_SIZE);
+    const size_t total_instances = use_tight_proxy ? m_tight_proxy_count : m_enabled_segments_count;
+    const size_t requested_begin = std::min(first_instance, total_instances);
+    const size_t requested_end = std::min(total_instances,
+        max_instances > total_instances - requested_begin ? total_instances : requested_begin + max_instances);
+    size_t rendered_end = requested_begin;
     const bool multi_bucket = bucket_count > 1;
     if (multi_bucket && (m_depth_guard_snapshot_tex_id == 0 ||
         m_depth_guard_snapshot_w != viewport[2] || m_depth_guard_snapshot_h != viewport[3])) {
@@ -3636,11 +3672,15 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     }
 
     for (size_t bucket = 0; !hide_raytraced && bucket < bucket_count; ++bucket) {
-        const size_t offset = one_pass_skinny_chunks ? 0u :
+        const size_t bucket_offset = one_pass_skinny_chunks ? 0u :
             (use_tight_proxy ? m_tight_proxy_bucket_offsets[bucket] : bucket * DEPTH_GUARD_BUCKET_SIZE);
-        const size_t end = one_pass_skinny_chunks ? m_enabled_segments_count :
+        const size_t bucket_end = one_pass_skinny_chunks ? m_enabled_segments_count :
             (use_tight_proxy ? m_tight_proxy_bucket_offsets[bucket + 1] :
-            std::min(offset + DEPTH_GUARD_BUCKET_SIZE, m_enabled_segments_count));
+            std::min(bucket_offset + DEPTH_GUARD_BUCKET_SIZE, m_enabled_segments_count));
+        const size_t offset = std::max(bucket_offset, requested_begin);
+        const size_t end = std::min(bucket_end, requested_end);
+        if (end <= offset)
+            continue;
         const size_t count = end - offset;
         const bool use_guard = bucket > 0;
 #ifndef ENABLE_OPENGL_ES
@@ -3695,9 +3735,14 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
 #endif // ENABLE_OPENGL_ES
             ++m_last_frame_profile.bucket_count;
         }
+        rendered_end = end;
     }
+    if (hide_raytraced)
+        rendered_end = total_instances;
 
-    render_proxy_wireframe_overlays(view_matrix, projection_matrix, camera_position, use_tight_proxy);
+    const ProgressiveRenderResult result{ rendered_end, total_instances, rendered_end >= total_instances };
+    if (result.complete)
+        render_proxy_wireframe_overlays(view_matrix, projection_matrix, camera_position, use_tight_proxy);
 #endif // ENABLE_OPENGL_ES
 
     glsafe(glCullFace(curr_cull_face_mode));
@@ -3720,6 +3765,7 @@ void ViewerImpl::render_segments(const Mat4x4& view_matrix, const Mat4x4& projec
     glsafe(glBindTexture(GL_TEXTURE_2D, curr_bound_texture));
 #endif // ENABLE_OPENGL_ES
     glsafe(glActiveTexture(curr_active_texture));
+    return result;
 }
 
 #ifndef ENABLE_OPENGL_ES

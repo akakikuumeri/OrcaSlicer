@@ -576,6 +576,9 @@ struct RenderOptions
     // Renders via Viewer::render_fast_preview (unshaded-mesh interactive
     // stand-in) instead of the normal SDF raymarch. Desktop only.
     bool  fast_preview       = false;
+    // Zero renders in one call. A positive value accumulates the same detailed
+    // image through Viewer::render_progressive using this instance batch size.
+    size_t progressive_batch_size = 0;
     // Raymarch Phong terms (see ExtrusionRenderSettings). Defaults mirror the
     // struct defaults ("current ray settings") so existing scenes are unaffected.
     float ambient            = 0.15f;
@@ -713,8 +716,20 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
 
     if (opts.fast_preview)
         viewer.render_fast_preview(view, proj);
-    else
+    else if (opts.progressive_batch_size == 0)
         viewer.render(view, proj);
+    else {
+        size_t offset = 0;
+        for (;;) {
+            const libvgcode::ProgressiveRenderResult progress =
+                viewer.render_progressive(view, proj, offset, opts.progressive_batch_size);
+            if (progress.complete)
+                break;
+            if (progress.next_offset <= offset)
+                throw std::runtime_error("progressive renderer did not advance");
+            offset = progress.next_offset;
+        }
+    }
     glFinish();
 
     GLuint read_tex = color_tex;
@@ -1230,6 +1245,21 @@ inline void verify_chunk_debug_inspector()
 // guard disabled. This catches a diamond that accidentally reaches outside a
 // detailed bead and hides a visible rounded shoulder.
 inline libvgcode::GCodeInputData make_dense_block_path(int layers, float size, float spacing, float layer_h, int turns);
+
+inline ImageDifference compare_progressive_to_single_pass()
+{
+    const libvgcode::GCodeInputData path = make_dense_block_path(4, 6.f, 0.5f, 0.2f, 8);
+    const libvgcode::Vec3 center = { 0.f, 0.f, 0.4f };
+    const libvgcode::Vec3 eye = { 8.f, -10.f, 9.f };
+    RenderOptions opts;
+    opts.width = 480;
+    opts.height = 360;
+    opts.max_chunk_vertices = 8;
+    opts.skinny_chunk_sdf = true;
+    const std::vector<uint8_t> single_pass = render_preview_rgba(path, eye, center, opts);
+    opts.progressive_batch_size = 7;
+    return compare_rgba(single_pass, render_preview_rgba(path, eye, center, opts));
+}
 
 inline ImageDifference compare_inner_core_depth_to_baseline()
 {

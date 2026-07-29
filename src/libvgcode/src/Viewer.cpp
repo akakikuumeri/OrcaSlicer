@@ -42,6 +42,13 @@ void Viewer::render(const Mat4x4& view_matrix, const Mat4x4& projection_matrix)
     m_impl->render(view_matrix, projection_matrix);
 }
 
+ProgressiveRenderResult Viewer::render_progressive(const Mat4x4& view_matrix,
+                                                   const Mat4x4& projection_matrix,
+                                                   size_t offset, size_t max_instances)
+{
+    return m_impl->render_progressive(view_matrix, projection_matrix, offset, max_instances);
+}
+
 void Viewer::render_fast_preview(const Mat4x4& view_matrix, const Mat4x4& projection_matrix)
 {
     m_impl->render_fast_preview(view_matrix, projection_matrix);

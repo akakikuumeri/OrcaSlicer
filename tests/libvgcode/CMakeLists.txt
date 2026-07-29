@@ -61,6 +61,14 @@ set_tests_properties(extrusion_preview_inner_core_depth_equivalence PROPERTIES
     TIMEOUT 60
 )
 
+add_test(NAME extrusion_preview_progressive_equivalence
+    COMMAND $<TARGET_FILE:extrusion_preview_render> --progressive-equivalence
+)
+set_tests_properties(extrusion_preview_progressive_equivalence PROPERTIES
+    LABELS "libvgcode;render"
+    TIMEOUT 60
+)
+
 add_test(NAME extrusion_preview_retract_marker_scene
     COMMAND $<TARGET_FILE:extrusion_preview_render> --retract-marker-scene "${CMAKE_CURRENT_BINARY_DIR}/retract-marker-scene.png"
 )

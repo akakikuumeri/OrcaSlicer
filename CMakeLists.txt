@@ -61,6 +61,14 @@ endif ()
 
 project(OrcaSlicer)
 
+# Apple Clang 21 ships libc++ only inside the SDK, but currently reports that
+# directory to CMake as an implicit include without searching it itself. CMake
+# consequently omits it from compile commands and C++ targets cannot find the
+# standard library. Add the SDK libc++ directory explicitly when present.
+if (APPLE AND EXISTS "${CMAKE_OSX_SYSROOT}/usr/include/c++/v1")
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-isystem${CMAKE_OSX_SYSROOT}/usr/include/c++/v1>")
+endif ()
+
 # Backward compatibility for old CMake versions
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_VERSION VERSION_LESS "3.25")
     set(LINUX ON CACHE BOOL "" FORCE)

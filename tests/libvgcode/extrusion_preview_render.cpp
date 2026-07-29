@@ -35,6 +35,7 @@ int main(int argc, char* argv[])
         bool chunk_debug_inspector = false;
         bool collinear_render_coalescing = false;
         bool inner_core_depth_equivalence = false;
+        bool progressive_equivalence = false;
         bool benchy_scenes = false;
         bool benchy_individual_edge_sdf = false;
         bool benchy_skinny_chunk_sdf = false;
@@ -96,6 +97,8 @@ int main(int argc, char* argv[])
                 collinear_render_coalescing = true;
             else if (arg == "--inner-core-depth-equivalence")
                 inner_core_depth_equivalence = true;
+            else if (arg == "--progressive-equivalence")
+                progressive_equivalence = true;
             else if (arg == "--benchy" || arg == "--benchy-scenes") {
                 benchy_scenes = true;
                 if (i + 1 < argc && argv[i + 1][0] != '-')
@@ -235,6 +238,14 @@ int main(int argc, char* argv[])
             std::cout << "inner core depth comparison: " << difference.changed_pixels << " changed pixels, max channel delta "
                       << int(difference.max_channel_delta) << ", mean channel delta " << difference.mean_channel_delta << '\n';
             return difference.changed_pixels < 200 && difference.mean_channel_delta < 0.005 ? 0 : 1;
+        }
+        if (progressive_equivalence) {
+            const extrusion_preview::ImageDifference difference = extrusion_preview::compare_progressive_to_single_pass();
+            std::cout << "progressive comparison: " << difference.changed_pixels << " changed pixels, max channel delta "
+                      << int(difference.max_channel_delta) << ", mean channel delta " << difference.mean_channel_delta << '\n';
+            // Apple's OpenGL driver may round a single shared-edge fragment one
+            // color step differently across otherwise identical draw calls.
+            return difference.changed_pixels <= 4 && difference.max_channel_delta <= 1 ? 0 : 1;
         }
         if (benchy_scenes) {
             extrusion_preview::render_benchy_scene_set(VGCODE_BENCHY_GCODE_PATH, benchy_scene_dir,
