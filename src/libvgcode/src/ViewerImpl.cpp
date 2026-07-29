@@ -18,12 +18,51 @@
 #include <cmath>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace libvgcode {
+
+struct ViewerLoadDiagnostics
+{
+    double reset_ms{ 0.0 };
+    double scan_ms{ 0.0 };
+    double extract_ms{ 0.0 };
+    double coalesce_ms{ 0.0 };
+    double gpu_init_ms{ 0.0 };
+    double entities_collect_ms{ 0.0 };
+    double entities_chunks_ms{ 0.0 };
+    double entities_sort_ms{ 0.0 };
+    double entities_proxies_ms{ 0.0 };
+    double entities_upload_ms{ 0.0 };
+    double entities_total_ms{ 0.0 };
+    double colors_ms{ 0.0 };
+    double total_ms{ 0.0 };
+    size_t vertices{ 0 };
+    size_t chunks{ 0 };
+    size_t proxies{ 0 };
+};
+
+static thread_local ViewerLoadDiagnostics g_viewer_load_diagnostics;
+
+static FILE* open_viewer_load_profile()
+{
+#if defined(_WIN32)
+    const char* temp_dir = std::getenv("TEMP");
+    if (temp_dir == nullptr)
+        temp_dir = std::getenv("TMP");
+    if (temp_dir == nullptr)
+        return nullptr;
+    char path[1024];
+    std::snprintf(path, sizeof(path), "%s\\orca_viewer_load_profile.log", temp_dir);
+    return std::fopen(path, "a");
+#else
+    return std::fopen("/tmp/orca_viewer_load_profile.log", "a");
+#endif
+}
 
 #ifndef ENABLE_OPENGL_ES
 // Chunks are split into draws of this size when the desktop depth guard is
@@ -1391,7 +1430,16 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
     if (gcode_data.vertices.empty())
         return;
 
+    using LoadClock = std::chrono::steady_clock;
+    const auto elapsed_ms = [](LoadClock::duration duration) {
+        return std::chrono::duration<double, std::milli>(duration).count();
+    };
+    g_viewer_load_diagnostics = {};
+    g_viewer_load_diagnostics.vertices = gcode_data.vertices.size();
+    const auto total_begin = LoadClock::now();
     reset();
+    const auto reset_end = LoadClock::now();
+    g_viewer_load_diagnostics.reset_ms = elapsed_ms(reset_end - total_begin);
 
     m_vertices = std::move(gcode_data.vertices);
     m_tool_colors = std::move(gcode_data.tools_colors);
@@ -1463,6 +1511,9 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
     if (m_settings.time_mode != ETimeMode::Normal && m_total_time[static_cast<size_t>(m_settings.time_mode)] == 0.0f)
         m_settings.time_mode = ETimeMode::Normal;
 
+    const auto scan_end = LoadClock::now();
+    g_viewer_load_diagnostics.scan_ms = elapsed_ms(scan_end - reset_end);
+
     // buffers to send to gpu
     // the last component is a dummy float to comply with GL_RGBA32F format
     std::vector<Vec4> positions;
@@ -1472,6 +1523,8 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
     extract_pos_and_or_hwa(m_vertices, m_travels_radius, m_wipes_radius, m_valid_lines_bitset, &positions, &heights_widths_angles, true);
     m_positions_cpu = positions;
     m_hwa_cpu       = heights_widths_angles;
+    const auto extract_end = LoadClock::now();
+    g_viewer_load_diagnostics.extract_ms = elapsed_ms(extract_end - scan_end);
 
     // Adjacent-vertex spacing is fixed geometry, not something that depends on
     // the currently visible layer range. Precompute it once here instead of
@@ -1615,6 +1668,9 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
         first_edge_index = last_edge_index + 1;
     }
 
+    const auto coalesce_end = LoadClock::now();
+    g_viewer_load_diagnostics.coalesce_ms = elapsed_ms(coalesce_end - extract_end);
+
     if (!positions.empty()) {
 #ifdef ENABLE_OPENGL_ES
         m_texture_data.init(m_positions_cpu.size());
@@ -1693,10 +1749,33 @@ void ViewerImpl::load(GCodeInputData&& gcode_data)
 #endif // ENABLE_OPENGL_ES
     }
 
+    const auto gpu_init_end = LoadClock::now();
+    g_viewer_load_diagnostics.gpu_init_ms = elapsed_ms(gpu_init_end - coalesce_end);
+
     update_view_full_range();
     m_view_range.set_visible(m_view_range.get_enabled());
     update_enabled_entities();
+    const auto entities_end = LoadClock::now();
     update_colors();
+    const auto colors_end = LoadClock::now();
+    g_viewer_load_diagnostics.entities_total_ms = elapsed_ms(entities_end - gpu_init_end);
+    g_viewer_load_diagnostics.colors_ms = elapsed_ms(colors_end - entities_end);
+    g_viewer_load_diagnostics.total_ms = elapsed_ms(colors_end - total_begin);
+    if (FILE* profile = open_viewer_load_profile()) {
+        std::fprintf(profile,
+            "vertices=%zu reset_ms=%.3f scan_ms=%.3f extract_ms=%.3f coalesce_ms=%.3f "
+            "gpu_init_ms=%.3f entities_ms=%.3f collect_ms=%.3f chunks_ms=%.3f sort_ms=%.3f "
+            "proxies_ms=%.3f upload_ms=%.3f colors_ms=%.3f total_ms=%.3f chunks=%zu proxies=%zu\n",
+            g_viewer_load_diagnostics.vertices, g_viewer_load_diagnostics.reset_ms,
+            g_viewer_load_diagnostics.scan_ms, g_viewer_load_diagnostics.extract_ms,
+            g_viewer_load_diagnostics.coalesce_ms, g_viewer_load_diagnostics.gpu_init_ms,
+            g_viewer_load_diagnostics.entities_total_ms, g_viewer_load_diagnostics.entities_collect_ms,
+            g_viewer_load_diagnostics.entities_chunks_ms, g_viewer_load_diagnostics.entities_sort_ms,
+            g_viewer_load_diagnostics.entities_proxies_ms, g_viewer_load_diagnostics.entities_upload_ms,
+            g_viewer_load_diagnostics.colors_ms, g_viewer_load_diagnostics.total_ms,
+            g_viewer_load_diagnostics.chunks, g_viewer_load_diagnostics.proxies);
+        std::fclose(profile);
+    }
 }
 
 void ViewerImpl::update_enabled_entities()
@@ -1706,6 +1785,12 @@ void ViewerImpl::update_enabled_entities()
         m_debug_highlighted_chunk_start = -1;
         return;
     }
+
+    using ProfileClock = std::chrono::steady_clock;
+    const auto profile_ms = [](ProfileClock::duration duration) {
+        return std::chrono::duration<double, std::milli>(duration).count();
+    };
+    const auto entities_begin = ProfileClock::now();
 
     std::vector<UVec4>  enabled_chunks;
     std::vector<uint32_t> enabled_options;
@@ -1988,6 +2073,7 @@ void ViewerImpl::update_enabled_entities()
 
         edge_starts.push_back({ static_cast<uint32_t>(i) });
     }
+    const auto collect_end = ProfileClock::now();
 
 #ifndef ENABLE_OPENGL_ES
     // Preserve the pre-coalescing list verbatim. SDF chunking may merge
@@ -2191,6 +2277,7 @@ void ViewerImpl::update_enabled_entities()
     for (const CollinearRenderRun* run : active_collinear_runs)
         emit_chunk(run->render_start, 2u, run->extension_bits, run->render_start,
                    run->first_source_edge, run->last_source_edge, true);
+    const auto chunks_end = ProfileClock::now();
 
 #ifndef ENABLE_OPENGL_ES
     // Depth-guard (see render_segments) needs top-down chunks only when more
@@ -2217,6 +2304,7 @@ void ViewerImpl::update_enabled_entities()
         debug_chunks   = std::move(sorted_debug_chunks);
     }
 #endif // ENABLE_OPENGL_ES
+    const auto sort_end = ProfileClock::now();
 
     for (size_t chunk_id = 0; chunk_id < debug_chunks.size(); ++chunk_id)
         debug_chunks[chunk_id].info.depth_bucket = chunk_id / DEBUG_DEPTH_BUCKET_SIZE;
@@ -2243,6 +2331,7 @@ void ViewerImpl::update_enabled_entities()
     // G-code streams fall back to regular chunk proxies rather than truncating
     // an index and rendering incorrect geometry.
     constexpr uint32_t TIGHT_PROXY_EDGE_LIMIT = (uint32_t(1) << 26u);
+    const auto proxies_begin = ProfileClock::now();
     if (m_positions_cpu.size() <= TIGHT_PROXY_EDGE_LIMIT) {
         for (size_t chunk_id = 0; chunk_id < enabled_chunks.size(); ++chunk_id) {
             const UVec4& chunk = enabled_chunks[chunk_id];
@@ -2270,6 +2359,7 @@ void ViewerImpl::update_enabled_entities()
     if (m_tight_proxy_bucket_offsets.back() != tight_proxies.size())
         m_tight_proxy_bucket_offsets.push_back(tight_proxies.size());
     m_tight_proxy_count = tight_proxies.size();
+    const auto proxies_end = ProfileClock::now();
 
     m_enabled_segments_count = enabled_chunks.size();
     m_vanilla_segments_count = vanilla_segments.size();
@@ -2317,6 +2407,14 @@ void ViewerImpl::update_enabled_entities()
     m_tight_proxy_tex_size = tight_proxies.size() * sizeof(UVec4);
     m_tight_proxy_desc_tex_size = tight_proxy_descs.size() * sizeof(ChunkDesc);
     glsafe(glBindBuffer(GL_TEXTURE_BUFFER, 0));
+    const auto upload_end = ProfileClock::now();
+    g_viewer_load_diagnostics.entities_collect_ms = profile_ms(collect_end - entities_begin);
+    g_viewer_load_diagnostics.entities_chunks_ms = profile_ms(chunks_end - collect_end);
+    g_viewer_load_diagnostics.entities_sort_ms = profile_ms(sort_end - chunks_end);
+    g_viewer_load_diagnostics.entities_proxies_ms = profile_ms(proxies_end - proxies_begin);
+    g_viewer_load_diagnostics.entities_upload_ms = profile_ms(upload_end - proxies_end);
+    g_viewer_load_diagnostics.chunks = enabled_chunks.size();
+    g_viewer_load_diagnostics.proxies = tight_proxies.size();
 #endif // ENABLE_OPENGL_ES
 
     m_debug_chunks = std::move(debug_chunks);

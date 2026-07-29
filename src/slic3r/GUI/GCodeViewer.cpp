@@ -1125,6 +1125,11 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
                 const std::vector<std::string>& str_color_print_colors, const BuildVolume& build_volume,
                 const std::vector<BoundingBoxf3>& exclude_bounding_box, ConfigOptionMode mode, bool only_gcode)
 {
+    using LoadClock = std::chrono::steady_clock;
+    const auto elapsed_ms = [](LoadClock::duration duration) {
+        return std::chrono::duration<double, std::milli>(duration).count();
+    };
+    const auto load_begin = LoadClock::now();
     m_loaded_as_preview = false;
     BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] load_as_gcode begin: result_id=" << gcode_result.id
                             << " moves=" << gcode_result.moves.size()
@@ -1163,7 +1168,9 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": gcode result %1%, new id %2%, gcode file %3% ") % (&gcode_result) % m_last_result_id % gcode_result.filename;
 
     // release gpu memory, if used
+    const auto reset_begin = LoadClock::now();
     reset();
+    const auto reset_end = LoadClock::now();
 
     //BBS: add mutex for protection of gcode result
     wxGetApp().plater()->suppress_background_process(true);
@@ -1178,7 +1185,9 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
     }
 
     // convert data from PrusaSlicer format to libvgcode format
+    const auto convert_begin = LoadClock::now();
     libvgcode::GCodeInputData data = libvgcode::convert(gcode_result, str_tool_colors, str_color_print_colors, m_viewer);
+    const auto convert_end = LoadClock::now();
 
 //#define ENABLE_DATA_EXPORT 1
 //#if ENABLE_DATA_EXPORT
@@ -1274,7 +1283,15 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
 
     // send data to the viewer
     m_viewer.reset_default_extrusion_roles_colors();
+    const auto viewer_begin = LoadClock::now();
     m_viewer.load(std::move(data));
+    const auto viewer_end = LoadClock::now();
+    BOOST_LOG_TRIVIAL(warning)
+        << "[PreviewLoadProfile] reset_ms=" << elapsed_ms(reset_end - reset_begin)
+        << " convert_ms=" << elapsed_ms(convert_end - convert_begin)
+        << " viewer_load_ms=" << elapsed_ms(viewer_end - viewer_begin)
+        << " elapsed_ms=" << elapsed_ms(viewer_end - load_begin)
+        << " moves=" << gcode_result.moves.size();
     BOOST_LOG_TRIVIAL(info) << "[PreviewTrace] load_as_gcode viewer loaded: vertices=" << m_viewer.get_vertices_count()
                             << " extrusion_roles=" << m_viewer.get_extrusion_roles().size()
                             << " content_serial=" << m_toolpath_content_serial;
@@ -1487,6 +1504,10 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
     m_gcode_check_result = gcode_result.gcode_check_result;
 
     filament_printable_reuslt = gcode_result.filament_printable_reuslt;
+    BOOST_LOG_TRIVIAL(warning)
+        << "[PreviewLoadProfile] post_viewer_ms=" << elapsed_ms(LoadClock::now() - viewer_end)
+        << " total_ms=" << elapsed_ms(LoadClock::now() - load_begin)
+        << " moves=" << gcode_result.moves.size();
     //BBS: add mutex for protection of gcode result
     gcode_result.unlock();
     wxGetApp().plater()->schedule_background_process();
@@ -2578,6 +2599,10 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
     InteractivePreview& ip = m_interactive_preview;
     const Camera& camera = wxGetApp().plater()->get_camera();
     const auto now = std::chrono::steady_clock::now();
+    static std::chrono::steady_clock::time_point profile_refinement_started{};
+    static size_t profile_refinement_batches = 0;
+    static size_t profile_refinement_total_instances = 0;
+    static double profile_refinement_submit_ms = 0.0;
     std::array<float, 32> cam{};
     const Matrix4f view = camera.get_view_matrix().matrix().cast<float>();
     const Matrix4f projection = camera.get_projection_matrix().matrix().cast<float>();
@@ -2864,6 +2889,13 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
             }
             if (valid && ip.pending_complete) {
                 if (!ip.pending_coarse) {
+                    BOOST_LOG_TRIVIAL(warning)
+                        << "[RaytraceProfile] total_ms="
+                        << std::chrono::duration<double, std::milli>(now - profile_refinement_started).count()
+                        << " submit_ms=" << profile_refinement_submit_ms
+                        << " batches=" << profile_refinement_batches
+                        << " instances=" << profile_refinement_total_instances
+                        << " canvas=" << canvas_width << "x" << canvas_height;
                     ip.has_settled_frame = true;
                     ip.settled_camera = ip.pending_camera;
                     ip.settled_visible_range = ip.pending_visible_range;
@@ -2975,6 +3007,10 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         }
         ip.progressive_active = true;
         ip.progressive_offset = 0;
+        profile_refinement_started = now;
+        profile_refinement_batches = 0;
+        profile_refinement_total_instances = 0;
+        profile_refinement_submit_ms = 0.0;
     } else {
         trace_path(launch_refinement ?
             (ip.progressive_coarse ? "continue_coarse_raytrace" : "continue_full_raytrace") :
@@ -3001,9 +3037,14 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
 #else
         constexpr size_t progressive_batch_size = std::numeric_limits<size_t>::max();
 #endif
+        const auto submit_begin = std::chrono::steady_clock::now();
         const libvgcode::ProgressiveRenderResult progress = m_viewer.render_progressive(
             libvgcode::convert(view), libvgcode::convert(projection),
             ip.progressive_offset, progressive_batch_size);
+        profile_refinement_submit_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - submit_begin).count();
+        ++profile_refinement_batches;
+        profile_refinement_total_instances = progress.total_count;
         ip.progressive_offset = progress.next_offset;
         ip.pending_complete = progress.complete;
         ip.pending_coarse = ip.progressive_coarse;

@@ -94,6 +94,15 @@ static const float g_purge_volume_one_time = 135.f;
 static const int g_max_flush_count = 4;
 static const size_t g_max_label_object = 64;
 
+struct GCodeExportDiagnostics {
+    std::chrono::nanoseconds file_write_time {};
+    std::chrono::nanoseconds processor_stream_time {};
+    size_t                   write_calls { 0 };
+    size_t                   bytes_written { 0 };
+};
+
+static thread_local GCodeExportDiagnostics g_gcode_export_diagnostics;
+
 static bool is_bambu_x2d_printer(const FullPrintConfig &config)
 {
     return config.printer_model.value == "Bambu Lab X2D";
@@ -2043,6 +2052,13 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
     if (print->is_step_done(psGCodeExport) && boost::filesystem::exists(boost::filesystem::path(path)))
         return;
 
+    using ExportClock = std::chrono::steady_clock;
+    const auto elapsed_ms = [](ExportClock::duration duration) {
+        return std::chrono::duration<double, std::milli>(duration).count();
+    };
+    g_gcode_export_diagnostics = {};
+    const auto export_begin = ExportClock::now();
+
     BOOST_LOG_TRIVIAL(info) << boost::format("Will export G-code to %1% soon")%path;
 
     GCodeProcessor::s_IsBBLPrinter = print->is_BBL_printer();
@@ -2093,13 +2109,27 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
     }
 
     try {
+        const auto generation_begin = ExportClock::now();
         this->_do_export(*print, file, thumbnail_cb);
+        const auto generation_end = ExportClock::now();
         file.flush();
         if (file.is_error()) {
             file.close();
             boost::nowide::remove(path_tmp.c_str());
             throw Slic3r::RuntimeError(std::string("G-code export to ") + path + " failed\nIs the disk full?\n");
         }
+        const auto stream_work = generation_end - generation_begin;
+        const auto measured_stream_work = g_gcode_export_diagnostics.file_write_time +
+                                          g_gcode_export_diagnostics.processor_stream_time;
+        const auto generator_filter_work = stream_work > measured_stream_work ?
+                                           stream_work - measured_stream_work : ExportClock::duration::zero();
+        BOOST_LOG_TRIVIAL(warning)
+            << "[GCodeProfile] generation_ms=" << elapsed_ms(stream_work)
+            << " generator_filters_ms=" << elapsed_ms(generator_filter_work)
+            << " processor_stream_ms=" << elapsed_ms(g_gcode_export_diagnostics.processor_stream_time)
+            << " file_write_ms=" << elapsed_ms(g_gcode_export_diagnostics.file_write_time)
+            << " write_calls=" << g_gcode_export_diagnostics.write_calls
+            << " bytes=" << g_gcode_export_diagnostics.bytes_written;
     } catch (std::exception & /* ex */) {
         // Rethrow on any exception. std::runtime_exception and CanceledException are expected to be thrown.
         // Close and remove the file.
@@ -2168,11 +2198,15 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
     std::vector<Polygons> extruder_unprintable_polys   = m_print->get_extruder_unprintable_polygons();
     Pointfs               plate_printable_area         = m_print->config().printable_area.values;
     Pointfs               wrapping_exclude_area_points = m_print->config().wrapping_exclude_area.values;
+    const auto validation_begin = ExportClock::now();
     m_processor.check_multi_extruder_gcode_valid(extruder_size, plate_printable_area, m_print->config().printable_height.value, wrapping_exclude_area_points,
                                                  extruder_unprintable_polys, m_print->get_extruder_printable_height(),  m_print->get_filament_maps(),
                                                  m_print->get_physical_unprintable_filaments(m_print->get_slice_used_filaments(false)));
+    const auto validation_end = ExportClock::now();
 
+    const auto finalize_begin = validation_end;
     m_processor.finalize(true);
+    const auto finalize_end = ExportClock::now();
 //    DoExport::update_print_estimated_times_stats(m_processor, print->m_print_statistics);
     DoExport::update_print_estimated_stats(m_processor, m_writer.extruders(), print->m_print_statistics, print->config());
     if (result != nullptr) {
@@ -2180,6 +2214,12 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
         // set the filename to the correct value
         result->filename = path;
     }
+
+    BOOST_LOG_TRIVIAL(warning)
+        << "[GCodeProfile] validation_ms=" << elapsed_ms(validation_end - validation_begin)
+        << " finalize_ms=" << elapsed_ms(finalize_end - finalize_begin)
+        << " post_finalize_ms=" << elapsed_ms(ExportClock::now() - finalize_end)
+        << " export_total_ms=" << elapsed_ms(ExportClock::now() - export_begin);
 
     //BBS: add some log for error output
     BOOST_LOG_TRIVIAL(debug) << boost::format("Finished processing gcode to %1% ") % path_tmp;
@@ -6305,10 +6345,18 @@ void GCode::GCodeOutputStream::write(const char *what)
 {
     if (what != nullptr) {
         const char* gcode = what;
+        const size_t length = ::strlen(gcode);
         // writes string to file
-        fwrite(gcode, 1, ::strlen(gcode), this->f);
+        const auto write_begin = std::chrono::steady_clock::now();
+        fwrite(gcode, 1, length, this->f);
+        const auto processor_begin = std::chrono::steady_clock::now();
         //FIXME don't allocate a string, maybe process a batch of lines?
-        m_processor.process_buffer(std::string(gcode));
+        m_processor.process_buffer(std::string(gcode, length));
+        const auto processor_end = std::chrono::steady_clock::now();
+        g_gcode_export_diagnostics.file_write_time += processor_begin - write_begin;
+        g_gcode_export_diagnostics.processor_stream_time += processor_end - processor_begin;
+        ++g_gcode_export_diagnostics.write_calls;
+        g_gcode_export_diagnostics.bytes_written += length;
     }
 }
 
