@@ -417,6 +417,12 @@ private:
     int m_uni_segments_backlight_id{ -1 };
     int m_uni_segments_rim_id{ -1 };
     int m_uni_segments_window_reflection_id{ -1 };
+    int m_uni_segments_screen_reflection_id{ -1 };
+    int m_uni_segments_screen_reflection_strength_id{ -1 };
+    int m_uni_segments_screen_reflection_max_distance_id{ -1 };
+    int m_uni_segments_screen_reflection_top_normal_min_id{ -1 };
+    int m_uni_segments_screen_reflection_min_height_id{ -1 };
+    int m_uni_segments_screen_reflection_distance_falloff_power_id{ -1 };
     int m_uni_segments_surface_grain_id{ -1 };
     int m_uni_segments_surface_grain_scale_id{ -1 };
     int m_uni_segments_surface_grain_strength_id{ -1 };
@@ -432,7 +438,10 @@ private:
     int m_uni_segments_prev_depth_tex_id{ -1 };
     int m_uni_segments_use_depth_guard_id{ -1 };
     int m_uni_segments_inner_core_depth_tex_id{ -1 };
+    int m_uni_segments_inner_core_color_tex_id{ -1 };
     int m_uni_segments_use_inner_core_depth_guard_id{ -1 };
+    int m_uni_segments_inverse_view_matrix_id{ -1 };
+    int m_uni_segments_inverse_projection_matrix_id{ -1 };
     int m_uni_segments_viewport_origin_id{ -1 };
     int m_uni_segments_fs_camera_position_id{ -1 };
     int m_uni_segments_ray_steps_id{ -1 };
@@ -443,6 +452,7 @@ private:
     int m_uni_inner_core_depth_projection_matrix_id{ -1 };
     int m_uni_inner_core_depth_positions_tex_id{ -1 };
     int m_uni_inner_core_depth_height_width_angle_tex_id{ -1 };
+    int m_uni_inner_core_depth_colors_tex_id{ -1 };
     int m_uni_inner_core_depth_segment_index_tex_id{ -1 };
     int m_uni_inner_core_depth_instance_offset_id{ -1 };
     // Uniforms for the fast (unshaded-mesh-turned-shaded) interactive preview.
@@ -680,6 +690,7 @@ private:
     int m_depth_guard_snapshot_h{ 0 };
     // Snapshot of the global inner diamond tubes. It stays fixed while the
     // detailed passes replace the main depth buffer with real SDF surfaces.
+    // SSR additionally attaches a flat extrusion-colour texture to this FBO.
     // Rendered into its own FBO (m_inner_core_depth_fbo_id), never the
     // shared scene depth buffer: the diamond is deliberately oversized
     // relative to the true bead (see InnerCoreDepth_Vertex_Shader), so its
@@ -688,6 +699,7 @@ private:
     // for the detailed SDF pass that follows.
     unsigned int m_inner_core_depth_fbo_id{ 0 };
     unsigned int m_inner_core_depth_snapshot_tex_id{ 0 };
+    unsigned int m_inner_core_color_snapshot_tex_id{ 0 };
     int m_inner_core_depth_snapshot_w{ 0 };
     int m_inner_core_depth_snapshot_h{ 0 };
     //

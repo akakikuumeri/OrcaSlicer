@@ -1034,6 +1034,12 @@ void GCodeViewer::init(ConfigOptionMode mode, PresetBundle* preset_bundle)
     try
     {
         m_viewer.init(reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+        // These are the app's intended toolpath appearance defaults. Apply
+        // them once here so a fresh launch renders the detailed path and its
+        // screen-space effects without requiring the debug appearance panel.
+        libvgcode::ExtrusionRenderSettings er = m_viewer.get_extrusion_render_settings();
+        er.fast_preview_while_moving = true;
+        m_viewer.set_extrusion_render_settings(er);
         glcheck();
     }
     catch (const std::exception& e)
@@ -1671,6 +1677,7 @@ void GCodeViewer::render_extrusion_geometry(int canvas_width, int canvas_height)
         m_interactive_preview.settled_shown = false;
         m_interactive_preview.has_settled_frame = false;
         m_interactive_preview.coarse_ready = false;
+        m_interactive_preview.progressive_full_ready = false;
         m_interactive_preview.fading = false;
         render_toolpaths();
     }
@@ -2651,12 +2658,24 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         settings.realistic_ssao_up_brightness_boost = 0.0f;
         settings.screen_space_reflection = false;
         settings.screen_space_reflection_strength = 0.0f;
+        settings.screen_space_reflection_max_distance_mm = 0.0f;
+        settings.screen_space_reflection_distance_falloff_power = 0.0f;
+        settings.screen_space_reflection_top_normal_min = 0.0f;
+        settings.screen_space_reflection_min_height_mm = 0.0f;
         return settings;
     };
     const auto settings_match = [&](const libvgcode::ExtrusionRenderSettings& a,
                                     const libvgcode::ExtrusionRenderSettings& b) {
-        const auto pa = pixel_settings(a);
-        const auto pb = pixel_settings(b);
+        // Default member assignment does not copy struct padding. Comparing
+        // the raw objects directly therefore made a newly added bool/float
+        // group look changed on every paint on macOS, continuously resetting
+        // the refinement debounce and preventing raytracing from starting.
+        libvgcode::ExtrusionRenderSettings pa;
+        libvgcode::ExtrusionRenderSettings pb;
+        std::memset(&pa, 0, sizeof(pa));
+        std::memset(&pb, 0, sizeof(pb));
+        pa = pixel_settings(a);
+        pb = pixel_settings(b);
         return std::memcmp(&pa, &pb, sizeof(pa)) == 0;
     };
     const auto ensure_cache_fbo = [&](unsigned int& framebuffer, unsigned int& color_texture,
@@ -2723,6 +2742,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         ip.fading = false;
         ip.progressive_active = false;
         ip.progressive_coarse = false;
+        ip.progressive_full_ready = false;
         ip.progressive_offset = 0;
     }
     const auto blit_cache_to_main = [&](unsigned int framebuffer, int width, int height,
@@ -2815,6 +2835,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         ip.last_change = now;
         ip.coarse_ready = false;
         ip.settled_shown = false;
+        ip.progressive_full_ready = false;
         ip.fading = false;
         if (ip.fence != nullptr) {
             ip.pending_stale = true;
@@ -2887,6 +2908,8 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
                 ip.coarse_settings = ip.pending_settings;
                 ip.coarse_content_serial = ip.pending_content_serial;
             }
+            if (valid && !ip.pending_coarse && !ip.pending_complete)
+                ip.progressive_full_ready = true;
             if (valid && ip.pending_complete) {
                 if (!ip.pending_coarse) {
                     BOOST_LOG_TRIVIAL(warning)
@@ -2902,6 +2925,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
                     ip.settled_view_type = ip.pending_view_type;
                     ip.settled_settings = ip.pending_settings;
                     ip.settled_content_serial = ip.pending_content_serial;
+                    ip.progressive_full_ready = false;
                     if (er.fast_preview_fade_ms <= 0.0f) {
                         ip.settled_shown = true;
                     } else {
@@ -2915,6 +2939,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
             } else if (!valid) {
                 if (ip.pending_coarse)
                     ip.coarse_ready = false;
+                ip.progressive_full_ready = false;
                 ip.progressive_active = false;
                 ip.progressive_coarse = false;
                 ip.progressive_offset = 0;
@@ -2937,10 +2962,19 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
         camera_matches(ip.coarse_camera) && ip.coarse_visible_range == visible_range &&
         ip.coarse_view_type == view_type && ip.coarse_content_serial == m_toolpath_content_serial &&
         settings_match(ip.coarse_settings, er);
+    const bool full_progress_valid = !navigating && !debug_proxy_view &&
+        ip.progressive_full_ready && ip.framebuffer != 0 &&
+        ip.width == canvas_width && ip.height == canvas_height &&
+        camera_matches(ip.pending_camera) && ip.pending_visible_range == visible_range &&
+        ip.pending_view_type == view_type && ip.pending_content_serial == m_toolpath_content_serial &&
+        settings_match(ip.pending_settings, er);
     const auto render_best_available_frame = [&]() {
         if (coarse_cache_valid) {
             blit_cache_to_main(ip.coarse_framebuffer, ip.coarse_width, ip.coarse_height,
                                ip.coarse_depth_texture, true);
+        } else if (full_progress_valid) {
+            blit_cache_to_main(ip.framebuffer, ip.width, ip.height,
+                               ip.depth_texture, false);
         } else {
             render_interaction_frame();
         }
@@ -3004,6 +3038,7 @@ void GCodeViewer::render_interactive_toolpaths(int canvas_width, int canvas_heig
             copy_main_base_to_cache(ip.coarse_framebuffer, ip.coarse_width, ip.coarse_height);
         } else {
             copy_main_base_to_cache(ip.framebuffer, ip.width, ip.height);
+            ip.progressive_full_ready = false;
         }
         ip.progressive_active = true;
         ip.progressive_offset = 0;
@@ -4529,17 +4564,6 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 changed = true;
             er.window_reflection = window_reflection;
 
-            bool screen_space_reflection = er.screen_space_reflection;
-            if (imgui.checkbox(_u8L("Top-face screen reflection"), screen_space_reflection))
-                changed = true;
-            er.screen_space_reflection = screen_space_reflection;
-            if (er.screen_space_reflection) {
-                float strength = er.screen_space_reflection_strength;
-                if (imgui.slider_float(into_u8(_u8L("Reflection strength")).c_str(), &strength, 0.0f, 0.6f, "%.2f"))
-                    changed = true;
-                er.screen_space_reflection_strength = strength;
-            }
-
             ImGui::Unindent(window_padding);
         }
 
@@ -4637,17 +4661,26 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 s.realistic_ssao_up_brightness_boost = 0.0f;
                 s.screen_space_reflection = false;
                 s.screen_space_reflection_strength = 0.0f;
+                s.screen_space_reflection_max_distance_mm = 0.0f;
+                s.screen_space_reflection_top_normal_min = 0.0f;
+                s.screen_space_reflection_min_height_mm = 0.0f;
+                s.screen_space_reflection_distance_falloff_power = 0.0f;
                 s.fast_preview_while_moving = false;
                 s.fast_preview_debounce_ms = 0.0f;
                 s.fast_preview_fade_ms = 0.0f;
                 return s;
             };
-            const auto old_sdf = sdf_key(old_er);
-            const auto new_sdf = sdf_key(m_viewer.get_extrusion_render_settings());
+            libvgcode::ExtrusionRenderSettings old_sdf;
+            libvgcode::ExtrusionRenderSettings new_sdf;
+            std::memset(&old_sdf, 0, sizeof(old_sdf));
+            std::memset(&new_sdf, 0, sizeof(new_sdf));
+            old_sdf = sdf_key(old_er);
+            new_sdf = sdf_key(m_viewer.get_extrusion_render_settings());
             if (std::memcmp(&old_sdf, &new_sdf, sizeof(old_sdf)) != 0) {
                 ++m_toolpath_content_serial;
                 m_interactive_preview.settled_shown = false;
                 m_interactive_preview.coarse_ready = false;
+                m_interactive_preview.progressive_full_ready = false;
                 m_interactive_preview.fading = false;
                 if (m_interactive_preview.fence != nullptr) {
                     glsafe(::glDeleteSync(static_cast<GLsync>(m_interactive_preview.fence)));

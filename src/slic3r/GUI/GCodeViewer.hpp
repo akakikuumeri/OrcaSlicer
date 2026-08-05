@@ -298,6 +298,10 @@ mutable bool m_no_render_path { false };
         // ahead of every later UI paint.
         bool progressive_active{ false };
         bool progressive_coarse{ false };
+        // True after at least one full-resolution SDF batch has completed.
+        // Present the mixed detailed/fast cache immediately instead of hiding
+        // all raytracing until the final batch.
+        bool progressive_full_ready{ false };
         size_t progressive_offset{ 0 };
         // Apple adapts the amount of geometry submitted between UI paints.
         // Coarse and Retina passes have different fragment costs, so retain

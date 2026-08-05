@@ -113,10 +113,23 @@ struct ExtrusionRenderSettings
     float rim{ 0.35f };
     // Realistic View-style circular window / porthole reflection highlight
     bool  window_reflection{ true };
-    // Optional, short-range screen-space reflections on near-horizontal
-    // toolpath faces. Kept separate from the analytical window highlight.
+    // Reserved settings kept for binary/source compatibility with preview
+    // builds that experimented with screen-space reflections. The app no
+    // longer exposes or renders that effect.
     bool  screen_space_reflection{ false };
     float screen_space_reflection_strength{ 0.22f };
+    float screen_space_reflection_max_distance_mm{ 6.0f };
+    float screen_space_reflection_distance_falloff_power{ 2.0f };
+    float screen_space_reflection_top_normal_min{ 0.72f };
+    float screen_space_reflection_min_height_mm{ 0.12f };
+    // Reserved settings kept for binary/source compatibility with preview
+    // builds that experimented with screen-space contact shadows. The app no
+    // longer exposes or renders that effect.
+    bool  screen_space_contact_shadows{ false };
+    float screen_space_contact_shadow_strength{ 0.45f };
+    float screen_space_contact_shadow_max_distance_mm{ 6.0f };
+    float screen_space_contact_shadow_softness_mm{ 0.35f };
+    float screen_space_contact_shadow_distance_falloff_power{ 2.0f };
     // World-space micro-bump shading for the detailed SDF preview. This is a
     // normal-map style effect: it deliberately does not move the raymarched
     // zero surface, depth, or silhouette. Scale is the dominant bump diameter

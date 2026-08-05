@@ -588,6 +588,12 @@ struct RenderOptions
     float backlight          = 0.35f;
     float rim                = 0.35f;
     bool  window_reflection  = true;
+    bool  screen_space_reflection = false;
+    float screen_space_reflection_strength = 0.22f;
+    float screen_space_reflection_max_distance_mm = 6.0f;
+    float screen_space_reflection_distance_falloff_power = 2.0f;
+    float screen_space_reflection_top_normal_min = 0.72f;
+    float screen_space_reflection_min_height_mm = 0.12f;
     bool  surface_grain      = true;
     // Fast/vanilla-preview Phong terms, independent of the raymarch ones
     // above. Mirrors the shipped ExtrusionRenderSettings defaults (see Types.hpp).
@@ -630,6 +636,12 @@ inline std::vector<uint8_t> render_preview_rgba(const libvgcode::GCodeInputData&
     er.backlight          = opts.backlight;
     er.rim                = opts.rim;
     er.window_reflection  = opts.window_reflection;
+    er.screen_space_reflection = opts.screen_space_reflection;
+    er.screen_space_reflection_strength = opts.screen_space_reflection_strength;
+    er.screen_space_reflection_max_distance_mm = opts.screen_space_reflection_max_distance_mm;
+    er.screen_space_reflection_distance_falloff_power = opts.screen_space_reflection_distance_falloff_power;
+    er.screen_space_reflection_top_normal_min = opts.screen_space_reflection_top_normal_min;
+    er.screen_space_reflection_min_height_mm = opts.screen_space_reflection_min_height_mm;
     er.surface_grain      = opts.surface_grain;
     er.fast_ambient       = opts.fast_ambient;
     er.fast_diffuse       = opts.fast_diffuse;
@@ -850,6 +862,80 @@ inline void render_fast_preview_scene(const std::filesystem::path& full_output_p
     render_preview_png(full_output_path, path, eye, center, opts);
     opts.fast_preview = true;
     render_preview_png(fast_output_path, path, eye, center, opts);
+}
+
+// A broad top-surface patch in front of a wall built from stacked extrusion
+// lines. From this camera, reflected view rays from the horizontal receiver
+// travel toward the wall, while the wall's own vertical faces must never
+// receive the effect.
+inline libvgcode::GCodeInputData make_top_reflection_scene(bool wall_on_lit_side = false)
+{
+    libvgcode::GCodeInputData data;
+    constexpr float bead_width = 0.45f;
+    constexpr float layer_height = 0.20f;
+
+    auto add_line = [&](libvgcode::Vec3 from, libvgcode::Vec3 to,
+                        libvgcode::EGCodeExtrusionRole role) {
+        libvgcode::PathVertex hop = extrude_vertex(from, layer_height, bead_width);
+        hop.type = libvgcode::EMoveType::Travel;
+        hop.role = role;
+        data.vertices.push_back(hop);
+        libvgcode::PathVertex mid = extrude_vertex({
+            0.5f * (from[0] + to[0]),
+            0.5f * (from[1] + to[1]),
+            0.5f * (from[2] + to[2]),
+        }, layer_height, bead_width);
+        mid.role = role;
+        data.vertices.push_back(mid);
+        libvgcode::PathVertex end = extrude_vertex(to, layer_height, bead_width);
+        end.role = role;
+        data.vertices.push_back(end);
+    };
+
+    // Closely packed top infill forms a continuous-looking horizontal
+    // receiver without introducing a mesh or a special harness-only surface.
+    for (int row = 0; row < 15; ++row) {
+        const float y = -4.2f + bead_width * static_cast<float>(row);
+        const bool reverse = (row & 1) != 0;
+        add_line({ reverse ? 4.4f : -4.4f, y, layer_height },
+                 { reverse ? -4.4f : 4.4f, y, layer_height },
+                 libvgcode::EGCodeExtrusionRole::TopSolidInfill);
+    }
+
+    // A stepped skyline makes the reflected silhouette unmistakable. Three
+    // adjacent bead columns give the wall enough depth for the conservative
+    // depth pass while retaining normal printed-layer geometry.
+    for (int layer = 0; layer < 15; ++layer) {
+        const float z = layer_height * static_cast<float>(layer + 1);
+        const float half_width = layer < 9 ? 3.8f : (layer < 12 ? 2.7f : 1.5f);
+        for (int depth = 0; depth < 3; ++depth) {
+            const float wall_y = wall_on_lit_side ? -2.35f : 2.35f;
+            const float y = wall_y + bead_width * static_cast<float>(depth);
+            add_line({ -half_width, y, z }, { half_width, y, z },
+                     libvgcode::EGCodeExtrusionRole::ExternalPerimeter);
+        }
+    }
+
+    return data;
+}
+
+inline void render_top_reflection_preview(const std::filesystem::path& output_path,
+                                          const std::filesystem::path& baseline_output_path,
+                                          int width = 1280, int height = 900)
+{
+    const libvgcode::GCodeInputData path = make_top_reflection_scene();
+    const libvgcode::Vec3 center = { 0.f, -0.15f, 0.65f };
+    const libvgcode::Vec3 eye = { 5.8f, -9.5f, 5.6f };
+
+    RenderOptions opts;
+    opts.width = width;
+    opts.height = height;
+    opts.screen_space_reflection = true;
+    opts.screen_space_reflection_strength = 0.72f;
+    opts.surface_grain = false;
+    render_preview_png(output_path, path, eye, center, opts);
+    opts.screen_space_reflection = false;
+    render_preview_png(baseline_output_path, path, eye, center, opts);
 }
 
 inline void verify_retract_marker_visibility()
@@ -2643,6 +2729,35 @@ inline void render_benchy_scene_set(const std::filesystem::path& gcode_path,
         (skinny_chunk_sdf ? "skinny-chunk SDF" : "parent-chunk SDF");
     std::printf("Wrote %s Benchy scene set to %s (1, %zu, %zu, and all %zu layers)\n", mode_name,
                 output_dir.string().c_str(), close_layers, side_layers, scene.layer_count);
+}
+
+inline void render_benchy_top_reflection(const std::filesystem::path& gcode_path,
+                                         const std::filesystem::path& output_path)
+{
+    const libvgcode::GCodeInputData path = load_gcode_paths(gcode_path);
+    const GCodeSceneBounds scene = get_gcode_scene_bounds(path);
+
+    constexpr float deg_to_rad = libvgcode::PI / 180.0f;
+    constexpr float yaw = 55.0f * deg_to_rad;
+    constexpr float elevation = 45.0f * deg_to_rad;
+    const float distance = 1.55f * scene.diagonal;
+    const float horizontal = distance * std::cos(elevation);
+    const libvgcode::Vec3 eye = {
+        scene.center[0] + horizontal * std::cos(yaw),
+        scene.center[1] - horizontal * std::sin(yaw),
+        scene.center[2] + distance * std::sin(elevation),
+    };
+
+    RenderOptions opts;
+    opts.width = 1280;
+    opts.height = 900;
+    opts.screen_space_reflection = true;
+    opts.screen_space_reflection_strength = 0.72f;
+    opts.screen_space_reflection_max_distance_mm = 10.0f;
+    opts.screen_space_reflection_top_normal_min = 0.72f;
+    opts.screen_space_reflection_min_height_mm = 0.12f;
+    opts.ssao_enabled = true;
+    render_preview_png(output_path, path, eye, scene.center, opts);
 }
 
 inline void run_gcode_chunk_scaling(const std::filesystem::path& gcode_path)

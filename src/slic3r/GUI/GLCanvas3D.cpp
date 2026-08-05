@@ -7925,6 +7925,7 @@ void GLCanvas3D::_render_ssao_pass(unsigned int width, unsigned int height, unsi
     shader->set_uniform("projection_matrix", Transform3d::Identity());
     shader->set_uniform("color_texture", 0);
     shader->set_uniform("depth_texture", 1);
+    shader->set_uniform("ao_enabled", er.ssao_enabled ? 1 : 0);
     shader->set_uniform("inv_tex_size", Vec2f(1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height)));
     shader->set_uniform("z_near", camera.get_near_z());
     shader->set_uniform("z_far", camera.get_far_z());
@@ -7941,8 +7942,10 @@ void GLCanvas3D::_render_ssao_pass(unsigned int width, unsigned int height, unsi
     shader->set_uniform("up_floor", er.realistic_ssao_up_floor);
     shader->set_uniform("up_brightness_boost", er.realistic_ssao_up_brightness_boost);
     shader->set_uniform("skip_bed_plane", use_depth_plane_bed_mask ? 1 : 0);
-    shader->set_uniform("inverse_view_projection_matrix", (camera.get_projection_matrix() * camera.get_view_matrix()).inverse());
-
+    const Transform3d view_projection = camera.get_projection_matrix() * camera.get_view_matrix();
+    shader->set_uniform("inverse_view_projection_matrix", view_projection.inverse());
+    const Vec3f camera_position_world = camera.get_position().cast<float>();
+    shader->set_uniform("camera_position_world", camera_position_world);
     glsafe(::glActiveTexture(GL_TEXTURE0));
     glsafe(::glBindTexture(GL_TEXTURE_2D, m_ssao_color_texture_id));
     glsafe(::glActiveTexture(GL_TEXTURE1));

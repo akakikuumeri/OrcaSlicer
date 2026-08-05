@@ -855,6 +855,12 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_segments_backlight_id              = glGetUniformLocation(m_segments_shader_id, "u_backlight");
     m_uni_segments_rim_id                    = glGetUniformLocation(m_segments_shader_id, "u_rim");
     m_uni_segments_window_reflection_id      = glGetUniformLocation(m_segments_shader_id, "u_window_reflection");
+    m_uni_segments_screen_reflection_id      = glGetUniformLocation(m_segments_shader_id, "u_screen_space_reflection");
+    m_uni_segments_screen_reflection_strength_id = glGetUniformLocation(m_segments_shader_id, "u_screen_space_reflection_strength");
+    m_uni_segments_screen_reflection_max_distance_id = glGetUniformLocation(m_segments_shader_id, "u_screen_space_reflection_max_distance_mm");
+    m_uni_segments_screen_reflection_top_normal_min_id = glGetUniformLocation(m_segments_shader_id, "u_screen_space_reflection_top_normal_min");
+    m_uni_segments_screen_reflection_min_height_id = glGetUniformLocation(m_segments_shader_id, "u_screen_space_reflection_min_height_mm");
+    m_uni_segments_screen_reflection_distance_falloff_power_id = glGetUniformLocation(m_segments_shader_id, "u_screen_space_reflection_distance_falloff_power");
     m_uni_segments_surface_grain_id          = glGetUniformLocation(m_segments_shader_id, "u_surface_grain");
     m_uni_segments_surface_grain_scale_id    = glGetUniformLocation(m_segments_shader_id, "u_surface_grain_scale_mm");
     m_uni_segments_surface_grain_strength_id = glGetUniformLocation(m_segments_shader_id, "u_surface_grain_strength");
@@ -869,7 +875,10 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_segments_prev_depth_tex_id          = glGetUniformLocation(m_segments_shader_id, "prev_depth_tex");
     m_uni_segments_use_depth_guard_id         = glGetUniformLocation(m_segments_shader_id, "u_use_depth_guard");
     m_uni_segments_inner_core_depth_tex_id    = glGetUniformLocation(m_segments_shader_id, "inner_core_depth_tex");
+    m_uni_segments_inner_core_color_tex_id    = glGetUniformLocation(m_segments_shader_id, "inner_core_color_tex");
     m_uni_segments_use_inner_core_depth_guard_id = glGetUniformLocation(m_segments_shader_id, "u_use_inner_core_depth_guard");
+    m_uni_segments_inverse_view_matrix_id     = glGetUniformLocation(m_segments_shader_id, "inverse_view_matrix");
+    m_uni_segments_inverse_projection_matrix_id = glGetUniformLocation(m_segments_shader_id, "inverse_projection_matrix");
     m_uni_segments_viewport_origin_id         = glGetUniformLocation(m_segments_shader_id, "u_viewport_origin");
     m_uni_segments_px_per_mm_id               = glGetUniformLocation(m_segments_shader_id, "u_px_per_mm");
     m_uni_segments_fs_camera_position_id     = glGetUniformLocation(m_segments_shader_id, "u_camera_position");
@@ -894,6 +903,7 @@ void ViewerImpl::init(const std::string& opengl_context_version)
     m_uni_inner_core_depth_projection_matrix_id = glGetUniformLocation(m_inner_core_depth_shader_id, "projection_matrix");
     m_uni_inner_core_depth_positions_tex_id = glGetUniformLocation(m_inner_core_depth_shader_id, "position_tex");
     m_uni_inner_core_depth_height_width_angle_tex_id = glGetUniformLocation(m_inner_core_depth_shader_id, "height_width_angle_tex");
+    m_uni_inner_core_depth_colors_tex_id = glGetUniformLocation(m_inner_core_depth_shader_id, "color_tex");
     m_uni_inner_core_depth_segment_index_tex_id = glGetUniformLocation(m_inner_core_depth_shader_id, "chunk_index_tex");
     m_uni_inner_core_depth_instance_offset_id = glGetUniformLocation(m_inner_core_depth_shader_id, "u_instance_offset");
 
@@ -902,6 +912,7 @@ void ViewerImpl::init(const std::string& opengl_context_version)
            m_uni_inner_core_depth_projection_matrix_id != -1 &&
            m_uni_inner_core_depth_positions_tex_id != -1 &&
            m_uni_inner_core_depth_height_width_angle_tex_id != -1 &&
+           m_uni_inner_core_depth_colors_tex_id != -1 &&
            m_uni_inner_core_depth_segment_index_tex_id != -1 &&
            m_uni_inner_core_depth_instance_offset_id != -1);
 
@@ -1175,6 +1186,7 @@ void ViewerImpl::reset()
     m_depth_guard_snapshot_h = 0;
     delete_framebuffers(m_inner_core_depth_fbo_id);
     delete_textures(m_inner_core_depth_snapshot_tex_id);
+    delete_textures(m_inner_core_color_snapshot_tex_id);
     m_inner_core_depth_snapshot_w = 0;
     m_inner_core_depth_snapshot_h = 0;
     delete_textures(m_enabled_segments_tex_id);
@@ -3435,6 +3447,14 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
         glsafe(glUniform1i(m_uni_segments_chunk_desc_tex_id, 4));
     glsafe(glUniformMatrix4fv(m_uni_segments_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
     glsafe(glUniformMatrix4fv(m_uni_segments_projection_matrix_id, 1, GL_FALSE, projection_matrix.data()));
+    if (m_uni_segments_inverse_view_matrix_id != -1) {
+        const Mat4x4 inverse_view_matrix = inverse(view_matrix);
+        glsafe(glUniformMatrix4fv(m_uni_segments_inverse_view_matrix_id, 1, GL_FALSE, inverse_view_matrix.data()));
+    }
+    if (m_uni_segments_inverse_projection_matrix_id != -1) {
+        const Mat4x4 inverse_projection_matrix = inverse(projection_matrix);
+        glsafe(glUniformMatrix4fv(m_uni_segments_inverse_projection_matrix_id, 1, GL_FALSE, inverse_projection_matrix.data()));
+    }
     glsafe(glUniform3fv(m_uni_segments_camera_position_id, 1, camera_position.data()));
 
     // Map UI quality slider (6..32) onto coarse raymarch steps; fragment shader
@@ -3456,6 +3476,22 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
         glsafe(glUniform1f(m_uni_segments_rim_id, er.rim));
     if (m_uni_segments_window_reflection_id != -1)
         glsafe(glUniform1f(m_uni_segments_window_reflection_id, er.window_reflection ? 1.0f : 0.0f));
+    // Screen-space effects are composited by the app after the detailed pass,
+    // using the completed raytraced color and depth. The former in-fragment
+    // implementation sampled conservative proxy geometry and visibly leaked
+    // its diamond silhouettes into reflections.
+    if (m_uni_segments_screen_reflection_id != -1)
+        glsafe(glUniform1f(m_uni_segments_screen_reflection_id, 0.0f));
+    if (m_uni_segments_screen_reflection_strength_id != -1)
+        glsafe(glUniform1f(m_uni_segments_screen_reflection_strength_id, er.screen_space_reflection_strength));
+    if (m_uni_segments_screen_reflection_max_distance_id != -1)
+        glsafe(glUniform1f(m_uni_segments_screen_reflection_max_distance_id, er.screen_space_reflection_max_distance_mm));
+    if (m_uni_segments_screen_reflection_top_normal_min_id != -1)
+        glsafe(glUniform1f(m_uni_segments_screen_reflection_top_normal_min_id, er.screen_space_reflection_top_normal_min));
+    if (m_uni_segments_screen_reflection_min_height_id != -1)
+        glsafe(glUniform1f(m_uni_segments_screen_reflection_min_height_id, er.screen_space_reflection_min_height_mm));
+    if (m_uni_segments_screen_reflection_distance_falloff_power_id != -1)
+        glsafe(glUniform1f(m_uni_segments_screen_reflection_distance_falloff_power_id, er.screen_space_reflection_distance_falloff_power));
     if (m_uni_segments_surface_grain_id != -1)
         glsafe(glUniform1f(m_uni_segments_surface_grain_id, er.surface_grain ? 1.0f : 0.0f));
     if (m_uni_segments_surface_grain_scale_id != -1)
@@ -3563,6 +3599,9 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
     int curr_bound_tex6 = 0;
     glsafe(glActiveTexture(GL_TEXTURE6));
     glsafe(glGetIntegerv(GL_TEXTURE_BINDING_2D, &curr_bound_tex6));
+    int curr_bound_tex8 = 0;
+    glsafe(glActiveTexture(GL_TEXTURE8));
+    glsafe(glGetIntegerv(GL_TEXTURE_BINDING_2D, &curr_bound_tex8));
 
     GLint viewport[4] = { 0, 0, 0, 0 };
     glsafe(glGetIntegerv(GL_VIEWPORT, viewport));
@@ -3599,10 +3638,11 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
     // of the detailed SDF beads, so it is safe both as initial scene depth and
     // as a guard texture. Keep debug proxy views untouched.
     const bool hide_raytraced = er.debug_hide_raytraced;
-    const bool use_inner_core_depth = !hide_raytraced &&
+    const bool use_inner_core_depth_guard = !hide_raytraced &&
         (use_tight_proxy || use_skinny_chunk_sdf) &&
         m_tight_proxy_count > 0 && er.inner_core_depth_guard &&
         m_fragment_profile_mode == 0 && bucket_count > 0;
+    const bool use_inner_core_depth = use_inner_core_depth_guard;
 #ifndef ENABLE_OPENGL_ES
     size_t frame_profile_group_size = 1;
     // GL_ARB_timer_query is widely available on the 3.2 compatibility
@@ -3631,9 +3671,11 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
     }
 #endif // ENABLE_OPENGL_ES
     if (use_inner_core_depth && (m_inner_core_depth_snapshot_tex_id == 0 ||
-        m_inner_core_depth_snapshot_w != viewport[2] || m_inner_core_depth_snapshot_h != viewport[3])) {
+        m_inner_core_depth_snapshot_w != viewport[2] || m_inner_core_depth_snapshot_h != viewport[3] ||
+        (er.screen_space_reflection && m_inner_core_color_snapshot_tex_id == 0))) {
         delete_framebuffers(m_inner_core_depth_fbo_id);
         delete_textures(m_inner_core_depth_snapshot_tex_id);
+        delete_textures(m_inner_core_color_snapshot_tex_id);
         glsafe(glGenTextures(1, &m_inner_core_depth_snapshot_tex_id));
         glsafe(glBindTexture(GL_TEXTURE_2D, m_inner_core_depth_snapshot_tex_id));
         glsafe(glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, viewport[2], viewport[3], 0,
@@ -3642,6 +3684,16 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
         glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
         glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
         glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+        if (er.screen_space_reflection) {
+            glsafe(glGenTextures(1, &m_inner_core_color_snapshot_tex_id));
+            glsafe(glBindTexture(GL_TEXTURE_2D, m_inner_core_color_snapshot_tex_id));
+            glsafe(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, viewport[2], viewport[3], 0,
+                GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
+            glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+            glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+            glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+            glsafe(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+        }
         m_inner_core_depth_snapshot_w = viewport[2];
         m_inner_core_depth_snapshot_h = viewport[3];
 
@@ -3656,7 +3708,12 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
         glsafe(glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo));
         glsafe(glBindFramebuffer(GL_FRAMEBUFFER, m_inner_core_depth_fbo_id));
         glsafe(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, m_inner_core_depth_snapshot_tex_id, 0));
-        glsafe(glDrawBuffer(GL_NONE));
+        if (m_inner_core_color_snapshot_tex_id != 0) {
+            glsafe(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                m_inner_core_color_snapshot_tex_id, 0));
+            glsafe(glDrawBuffer(GL_COLOR_ATTACHMENT0));
+        } else
+            glsafe(glDrawBuffer(GL_NONE));
         glsafe(glReadBuffer(GL_NONE));
         assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
         glsafe(glBindFramebuffer(GL_FRAMEBUFFER, prev_fbo));
@@ -3679,13 +3736,16 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
         glsafe(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo));
         glsafe(glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo));
         glsafe(glBindFramebuffer(GL_FRAMEBUFFER, m_inner_core_depth_fbo_id));
-        glsafe(glClear(GL_DEPTH_BUFFER_BIT));
+        glsafe(glDrawBuffer(er.screen_space_reflection ? GL_COLOR_ATTACHMENT0 : GL_NONE));
+        glsafe(glClear(GL_DEPTH_BUFFER_BIT | (er.screen_space_reflection ? GL_COLOR_BUFFER_BIT : 0)));
         glsafe(glEnable(GL_DEPTH_TEST));
-        glsafe(glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE));
+        glsafe(glColorMask(er.screen_space_reflection, er.screen_space_reflection,
+                           er.screen_space_reflection, er.screen_space_reflection));
         glsafe(glDepthMask(GL_TRUE));
         glsafe(glUseProgram(m_inner_core_depth_shader_id));
         glsafe(glUniform1i(m_uni_inner_core_depth_positions_tex_id, 0));
         glsafe(glUniform1i(m_uni_inner_core_depth_height_width_angle_tex_id, 1));
+        glsafe(glUniform1i(m_uni_inner_core_depth_colors_tex_id, 2));
         glsafe(glUniform1i(m_uni_inner_core_depth_segment_index_tex_id, 3));
         glsafe(glUniform1i(m_uni_inner_core_depth_instance_offset_id, 0));
         glsafe(glUniformMatrix4fv(m_uni_inner_core_depth_view_matrix_id, 1, GL_FALSE, view_matrix.data()));
@@ -3715,6 +3775,10 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
         glsafe(glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read_fbo));
         glsafe(glActiveTexture(GL_TEXTURE6));
         glsafe(glBindTexture(GL_TEXTURE_2D, m_inner_core_depth_snapshot_tex_id));
+        if (er.screen_space_reflection) {
+            glsafe(glActiveTexture(GL_TEXTURE8));
+            glsafe(glBindTexture(GL_TEXTURE_2D, m_inner_core_color_snapshot_tex_id));
+        }
         if (m_frame_profiling_enabled) {
 #ifndef ENABLE_OPENGL_ES
             if (m_frame_profile_uses_gpu_timers)
@@ -3743,8 +3807,10 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
         glsafe(glUniform1i(m_uni_segments_prev_depth_tex_id, 5));
     if (m_uni_segments_inner_core_depth_tex_id != -1)
         glsafe(glUniform1i(m_uni_segments_inner_core_depth_tex_id, 6));
+    if (m_uni_segments_inner_core_color_tex_id != -1)
+        glsafe(glUniform1i(m_uni_segments_inner_core_color_tex_id, 8));
     if (m_uni_segments_use_inner_core_depth_guard_id != -1)
-        glsafe(glUniform1f(m_uni_segments_use_inner_core_depth_guard_id, use_inner_core_depth ? 1.0f : 0.0f));
+        glsafe(glUniform1f(m_uni_segments_use_inner_core_depth_guard_id, use_inner_core_depth_guard ? 1.0f : 0.0f));
     if (m_uni_segments_viewport_origin_id != -1)
         glsafe(glUniform2i(m_uni_segments_viewport_origin_id, viewport[0], viewport[1]));
 
@@ -3855,6 +3921,8 @@ ProgressiveRenderResult ViewerImpl::render_segments(const Mat4x4& view_matrix, c
     glsafe(glBindTexture(GL_TEXTURE_2D, curr_bound_tex6));
     glsafe(glActiveTexture(GL_TEXTURE7));
     glsafe(glBindTexture(GL_TEXTURE_BUFFER, curr_bound_tex7));
+    glsafe(glActiveTexture(GL_TEXTURE8));
+    glsafe(glBindTexture(GL_TEXTURE_2D, curr_bound_tex8));
     for (int i = 0; i < static_cast<int>(curr_bound_texture.size()); ++i) {
         glsafe(glActiveTexture(GL_TEXTURE0 + i));
         glsafe(glBindTexture(GL_TEXTURE_BUFFER, curr_bound_texture[i]));
