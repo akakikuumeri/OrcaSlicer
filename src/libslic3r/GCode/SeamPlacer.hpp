@@ -59,13 +59,12 @@ struct SeamCandidate {
   SeamCandidate(const Vec3f &pos, Perimeter &perimeter,
                 float local_ccw_angle,
                 EnforcedBlockedSeamPoint type) :
-                                                 position(pos), perimeter(perimeter), visibility(0.0f), overhang(0.0f), embedded_distance(0.0f), local_ccw_angle(
+                                                 position(pos), perimeter(perimeter), overhang(0.0f), embedded_distance(0.0f), local_ccw_angle(
                                                                                                                                                      local_ccw_angle), type(type), central_enforcer(false) {
   }
   const Vec3f position;
   // pointer to Perimeter loop of this point. It is shared across all points of the loop
   Perimeter &perimeter;
-  float visibility;
   float overhang;
   float unsupported_dist;
   // distance inside the merged layer regions, for detecting perimeter points which are hidden indside the print (e.g. multimaterial join)
@@ -110,20 +109,14 @@ struct PrintObjectSeamData
 
 class SeamPlacer {
 public:
-  // Number of samples generated on the mesh. There are sqr_rays_per_sample_point*sqr_rays_per_sample_point rays casted from each samples
-  static constexpr size_t raycasting_visibility_samples_count = 30000;
-  static constexpr size_t fast_decimation_triangle_count_target = 16000;
-  //square of number of rays per sample point
-  static constexpr size_t sqr_rays_per_sample_point = 5;
-
   // snapping angle - angles larger than this value will be snapped to during seam painting
   static constexpr float sharp_angle_snapping_threshold = 55.0f * float(PI) / 180.0f;
   // overhang angle for seam placement that still yields good results, in degrees, measured from vertical direction
   static constexpr float overhang_angle_threshold = 45.0f * float(PI) / 180.0f;
 
-  // determines angle importance compared to visibility ( neutral value is 1.0f. )
+  // Weight of the corner-angle penalty in seam candidate ranking.
   static constexpr float angle_importance_aligned = 0.6f;
-  static constexpr float angle_importance_nearest = 1.0f; // use much higher angle importance for nearest mode, to combat the visibility info noise
+  static constexpr float angle_importance_nearest = 1.0f;
 
   // For long polygon sides, if they are close to the custom seam drawings, they are oversampled with this step size
   static constexpr float enforcer_oversampling_distance = 0.2f;
@@ -146,8 +139,6 @@ public:
   void place_seam(const Layer *layer, ExtrusionLoop &loop, const Point &last_pos, float& overhang) const;
 private:
   void gather_seam_candidates(const PrintObject *po, const SeamPlacerImpl::GlobalModelInfo &global_model_info);
-  void calculate_candidates_visibility(const PrintObject *po,
-                                       const SeamPlacerImpl::GlobalModelInfo &global_model_info);
   void calculate_overhangs_and_layer_embedding(const PrintObject *po);
   void align_seam_points(const PrintObject *po, const SeamPlacerImpl::SeamComparator &comparator);
   std::vector<std::pair<size_t, size_t>> find_seam_string(const PrintObject *po,

@@ -6,7 +6,6 @@
 #include "tbb/blocked_range.h"
 #include "tbb/parallel_reduce.h"
 #include <boost/log/trivial.hpp>
-#include <random>
 #include <algorithm>
 #include <queue>
 
@@ -19,9 +18,6 @@
 #include "libslic3r/Layer.hpp"
 
 #include "libslic3r/Geometry/Curves.hpp"
-#include "libslic3r/ShortEdgeCollapse.hpp"
-#include "libslic3r/TriangleSetSampling.hpp"
-
 #include "libslic3r/Utils.hpp"
 
 //#define DEBUG_FILES
@@ -34,10 +30,6 @@
 namespace Slic3r {
 
 namespace SeamPlacerImpl {
-
-template<typename T> int sgn(T val) {
-  return int(T(0) < val) - int(val < T(0));
-}
 
 // base function: ((e^(((1)/(x^(2)+1)))-1)/(e-1))
 // checkout e.g. here: https://www.geogebra.org/calculator
@@ -56,174 +48,6 @@ float compute_angle_penalty(float ccw_angle) {
   // https://github.com/prusa3d/PrusaSlicer/tree/master/doc/seam_placement/corner_penalty_function.png
   return gauss(ccw_angle, 0.0f, 1.0f, 3.0f) +
          1.0f / (2 + std::exp(-ccw_angle));
-}
-
-/// Coordinate frame
-class Frame {
-public:
-  Frame() {
-    mX = Vec3f(1, 0, 0);
-    mY = Vec3f(0, 1, 0);
-    mZ = Vec3f(0, 0, 1);
-  }
-
-  Frame(const Vec3f &x, const Vec3f &y, const Vec3f &z) :
-                                                          mX(x), mY(y), mZ(z) {
-  }
-
-  void set_from_z(const Vec3f &z) {
-    mZ = z.normalized();
-    Vec3f tmpZ = mZ;
-    Vec3f tmpX = (std::abs(tmpZ.x()) > 0.99f) ? Vec3f(0, 1, 0) : Vec3f(1, 0, 0);
-    mY = (tmpZ.cross(tmpX)).normalized();
-    mX = mY.cross(tmpZ);
-  }
-
-  Vec3f to_world(const Vec3f &a) const {
-    return a.x() * mX + a.y() * mY + a.z() * mZ;
-  }
-
-  Vec3f to_local(const Vec3f &a) const {
-    return Vec3f(mX.dot(a), mY.dot(a), mZ.dot(a));
-  }
-
-  const Vec3f& binormal() const {
-    return mX;
-  }
-
-  const Vec3f& tangent() const {
-    return mY;
-  }
-
-  const Vec3f& normal() const {
-    return mZ;
-  }
-
-private:
-  Vec3f mX, mY, mZ;
-};
-
-Vec3f sample_sphere_uniform(const Vec2f &samples) {
-  float term1 = 2.0f * float(PI) * samples.x();
-  float term2 = 2.0f * sqrt(samples.y() - samples.y() * samples.y());
-  return {cos(term1) * term2, sin(term1) * term2,
-          1.0f - 2.0f * samples.y()};
-}
-
-Vec3f sample_hemisphere_uniform(const Vec2f &samples) {
-  float term1 = 2.0f * float(PI) * samples.x();
-  float term2 = 2.0f * sqrt(samples.y() - samples.y() * samples.y());
-  return {cos(term1) * term2, sin(term1) * term2,
-          abs(1.0f - 2.0f * samples.y())};
-}
-
-Vec3f sample_power_cosine_hemisphere(const Vec2f &samples, float power) {
-  float term1 = 2.f * float(PI) * samples.x();
-  float term2 = pow(samples.y(), 1.f / (power + 1.f));
-  float term3 = sqrt(1.f - term2 * term2);
-
-  return Vec3f(cos(term1) * term3, sin(term1) * term3, term2);
-}
-
-std::vector<float> raycast_visibility(const AABBTreeIndirect::Tree<3, float> &raycasting_tree,
-                                      const indexed_triangle_set &triangles,
-                                      const TriangleSetSamples &samples,
-                                      size_t negative_volumes_start_index,
-                                      SeamPosition seam_position = spAligned) {
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: raycast visibility of " << samples.positions.size() << " samples over " << triangles.indices.size()
-      << " triangles: end";
-
-  //prepare uniform samples of a hemisphere
-  float step_size = 1.0f / SeamPlacer::sqr_rays_per_sample_point;
-  std::vector<Vec3f> precomputed_sample_directions(
-      SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point);
-  for (size_t x_idx = 0; x_idx < SeamPlacer::sqr_rays_per_sample_point; ++x_idx) {
-    float sample_x = x_idx * step_size + step_size / 2.0;
-    for (size_t y_idx = 0; y_idx < SeamPlacer::sqr_rays_per_sample_point; ++y_idx) {
-      size_t dir_index = x_idx * SeamPlacer::sqr_rays_per_sample_point + y_idx;
-      float sample_y = y_idx * step_size + step_size / 2.0;
-      precomputed_sample_directions[dir_index] = sample_hemisphere_uniform( { sample_x, sample_y });
-    }
-  }
-
-  bool model_contains_negative_parts = negative_volumes_start_index < triangles.indices.size();
-
-  std::vector<float> result(samples.positions.size());
-  tbb::parallel_for(tbb::blocked_range<size_t>(0, result.size()),
-                    [&triangles, &precomputed_sample_directions, model_contains_negative_parts, negative_volumes_start_index,
-                     &raycasting_tree, &result, &samples, seam_position](tbb::blocked_range<size_t> r) {
-                      // Maintaining hits memory outside of the loop, so it does not have to be reallocated for each query.
-                      std::vector<igl::Hit<float>> hits;
-                      for (size_t s_idx = r.begin(); s_idx < r.end(); ++s_idx) {
-                        result[s_idx] = 1.0f;
-                        constexpr float decrease_step = 1.0f
-                                                        / (SeamPlacer::sqr_rays_per_sample_point * SeamPlacer::sqr_rays_per_sample_point);
-
-                        const Vec3f &center = samples.positions[s_idx];
-                        const Vec3f &normal = samples.normals[s_idx];
-                        if (seam_position == spAlignedBack) {
-                            const float front_adjustment = std::clamp((normal.dot(Vec3f(0.0f, -1.0f, 0.0f)) + 1.2f) * 0.5f, 0.0f, 1.0f);
-                            result[s_idx] += front_adjustment;
-                        }
-
-                        // apply the local direction via Frame struct - the local_dir is with respect to +Z being forward
-                        Frame f;
-                        f.set_from_z(normal);
-
-                        for (const auto &dir : precomputed_sample_directions) {
-                          Vec3f final_ray_dir = (f.to_world(dir));
-                          if (!model_contains_negative_parts) {
-                            igl::Hit<float> hitpoint;
-                            // FIXME: This AABBTTreeIndirect query will not compile for float ray origin and
-                            // direction.
-                            Vec3d final_ray_dir_d = final_ray_dir.cast<double>();
-                            Vec3d ray_origin_d = (center + normal * 0.01f).cast<double>(); // start above surface.
-                            bool hit = AABBTreeIndirect::intersect_ray_first_hit(triangles.vertices,
-                                                                                 triangles.indices, raycasting_tree, ray_origin_d, final_ray_dir_d, hitpoint);
-                            if (hit && its_face_normal(triangles, hitpoint.id).dot(final_ray_dir) <= 0) {
-                              result[s_idx] -= decrease_step;
-                            }
-                          } else { //TODO improve logic for order based boolean operations - consider order of volumes
-                            bool casting_from_negative_volume = samples.triangle_indices[s_idx]
-                                                                >= negative_volumes_start_index;
-
-                            Vec3d ray_origin_d = (center + normal * 0.01f).cast<double>(); // start above surface.
-                            if (casting_from_negative_volume) { // if casting from negative volume face, invert direction, change start pos
-                              final_ray_dir = -1.0 * final_ray_dir;
-                              ray_origin_d = (center - normal * 0.01f).cast<double>();
-                            }
-                            Vec3d final_ray_dir_d = final_ray_dir.cast<double>();
-                            bool some_hit = AABBTreeIndirect::intersect_ray_all_hits(triangles.vertices,
-                                                                                     triangles.indices, raycasting_tree,
-                                                                                     ray_origin_d, final_ray_dir_d, hits);
-                            if (some_hit) {
-                              int counter = 0;
-                              // NOTE: iterating in reverse, from the last hit for one simple reason: We know the state of the ray at that point;
-                              //  It cannot be inside model, and it cannot be inside negative volume
-                              for (int hit_index = int(hits.size()) - 1; hit_index >= 0; --hit_index) {
-                                Vec3f face_normal = its_face_normal(triangles, hits[hit_index].id);
-                                if (hits[hit_index].id >= int(negative_volumes_start_index)) { //negative volume hit
-                                  counter -= sgn(face_normal.dot(final_ray_dir)); // if volume face aligns with ray dir, we are leaving negative space
-                                                                                               // which in reverse hit analysis means, that we are entering negative space :) and vice versa
-                                } else {
-                                  counter += sgn(face_normal.dot(final_ray_dir));
-                                }
-                              }
-                              if (counter == 0) {
-                                result[s_idx] -= decrease_step;
-                              }
-                            }
-                          }
-                        }
-                      }
-                    });
-
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: raycast visibility of " << samples.positions.size() << " samples over " << triangles.indices.size()
-      << " triangles: end";
-
-  return result;
 }
 
 std::vector<float> calculate_polygon_angles_at_vertices(const Polygon &polygon, const std::vector<float> &lengths,
@@ -276,28 +100,9 @@ std::vector<float> calculate_polygon_angles_at_vertices(const Polygon &polygon, 
   return result;
 }
 
-struct CoordinateFunctor {
-  const std::vector<Vec3f> *coordinates;
-  CoordinateFunctor(const std::vector<Vec3f> *coords) :
-                                                        coordinates(coords) {
-  }
-  CoordinateFunctor() :
-                        coordinates(nullptr) {
-  }
-
-  const float& operator()(size_t idx, size_t dim) const {
-    return coordinates->operator [](idx)[dim];
-  }
-};
-
-// structure to store global information about the model - occlusion hits, enforcers, blockers
+// Structure holding the seam-painting enforcers and blockers shared by all
+// layers of an object.
 struct GlobalModelInfo {
-  TriangleSetSamples mesh_samples;
-  std::vector<float> mesh_samples_visibility;
-  CoordinateFunctor mesh_samples_coordinate_functor;
-  KDTreeIndirect<3, float, CoordinateFunctor> mesh_samples_tree { CoordinateFunctor { } };
-  float mesh_samples_radius;
-
   indexed_triangle_set enforcers;
   indexed_triangle_set blockers;
   AABBTreeIndirect::Tree<3, float> enforcers_tree;
@@ -321,86 +126,7 @@ struct GlobalModelInfo {
                                                        blockers_tree, position, radius_sqr);
   }
 
-  float calculate_point_visibility(const Vec3f &position) const {
-    std::vector<size_t> points = find_nearby_points(mesh_samples_tree, position, mesh_samples_radius);
-    if (points.empty()) {
-      return 1.0f;
-    }
-
-    auto compute_dist_to_plane = [](const Vec3f &position, const Vec3f &plane_origin, const Vec3f &plane_normal) {
-      Vec3f orig_to_point = position - plane_origin;
-      return std::abs(orig_to_point.dot(plane_normal));
-    };
-
-    float total_weight = 0;
-    float total_visibility = 0;
-    for (size_t i = 0; i < points.size(); ++i) {
-      size_t sample_idx = points[i];
-
-      Vec3f sample_point = this->mesh_samples.positions[sample_idx];
-      Vec3f sample_normal = this->mesh_samples.normals[sample_idx];
-
-      float weight = mesh_samples_radius - compute_dist_to_plane(position, sample_point, sample_normal);
-      weight += (mesh_samples_radius - (position - sample_point).norm());
-      total_visibility += weight * mesh_samples_visibility[sample_idx];
-      total_weight += weight;
-    }
-
-    return total_visibility / total_weight;
-
-  }
-
-#ifdef DEBUG_FILES
-  void debug_export(const indexed_triangle_set &obj_mesh) const {
-
-    indexed_triangle_set divided_mesh = obj_mesh;
-    Slic3r::CNumericLocalesSetter locales_setter;
-
-    {
-      auto filename = debug_out_path("visiblity.obj");
-      FILE *fp = boost::nowide::fopen(filename.c_str(), "w");
-      if (fp == nullptr) {
-        BOOST_LOG_TRIVIAL(error)
-            << "stl_write_obj: Couldn't open " << filename << " for writing";
-        return;
-      }
-
-      for (size_t i = 0; i < divided_mesh.vertices.size(); ++i) {
-        float visibility = calculate_point_visibility(divided_mesh.vertices[i]);
-        Vec3f color = value_to_rgbf(0.0f, 1.0f, visibility);
-        fprintf(fp, "v %f %f %f  %f %f %f\n",
-                divided_mesh.vertices[i](0), divided_mesh.vertices[i](1), divided_mesh.vertices[i](2),
-                color(0), color(1), color(2));
-      }
-      for (size_t i = 0; i < divided_mesh.indices.size(); ++i)
-        fprintf(fp, "f %d %d %d\n", divided_mesh.indices[i][0] + 1, divided_mesh.indices[i][1] + 1,
-                divided_mesh.indices[i][2] + 1);
-      fclose(fp);
-    }
-
-    {
-      auto filename = debug_out_path("visiblity_samples.obj");
-      FILE *fp = boost::nowide::fopen(filename.c_str(), "w");
-      if (fp == nullptr) {
-        BOOST_LOG_TRIVIAL(error)
-            << "stl_write_obj: Couldn't open " << filename << " for writing";
-        return;
-      }
-
-      for (size_t i = 0; i < mesh_samples.positions.size(); ++i) {
-        float visibility = mesh_samples_visibility[i];
-        Vec3f color = value_to_rgbf(0.0f, 1.0f, visibility);
-        fprintf(fp, "v %f %f %f  %f %f %f\n",
-                mesh_samples.positions[i](0), mesh_samples.positions[i](1), mesh_samples.positions[i](2),
-                color(0), color(1), color(2));
-      }
-      fclose(fp);
-    }
-
-  }
-#endif
-}
-;
+};
 
 //Extract perimeter polygons of the given layer
 Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerRegion*> &corresponding_regions_out) {
@@ -621,96 +347,9 @@ std::pair<size_t, size_t> find_previous_and_next_perimeter_point(const std::vect
   return {size_t(prev),size_t(next)};
 }
 
-// Computes all global model info - transforms object, performs raycasting
-void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
-                              std::function<void(void)> throw_if_canceled,
-                              SeamPosition seam_position = spAligned) {
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: gather occlusion meshes: start";
-  auto obj_transform = po->trafo_centered();
-  indexed_triangle_set triangle_set;
-  indexed_triangle_set negative_volumes_set;
-  //add all parts
-  for (const ModelVolume *model_volume : po->model_object()->volumes) {
-    if (model_volume->type() == ModelVolumeType::MODEL_PART
-        || model_volume->type() == ModelVolumeType::NEGATIVE_VOLUME) {
-      auto model_transformation = model_volume->get_matrix();
-      indexed_triangle_set model_its = model_volume->mesh().its;
-      // ORCA: Mirrored transforms flip winding, keep normals outward
-      its_transform(model_its, model_transformation, true);
-      if (model_volume->type() == ModelVolumeType::MODEL_PART) {
-        its_merge(triangle_set, model_its);
-      } else {
-        its_merge(negative_volumes_set, model_its);
-      }
-    }
-  }
-  throw_if_canceled();
-
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: gather occlusion meshes: end";
-
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: decimate: start";
-  its_short_edge_collpase(triangle_set, SeamPlacer::fast_decimation_triangle_count_target);
-  its_short_edge_collpase(negative_volumes_set, SeamPlacer::fast_decimation_triangle_count_target);
-
-  size_t negative_volumes_start_index = triangle_set.indices.size();
-  its_merge(triangle_set, negative_volumes_set);
-  // ORCA: Mirroring flips normals, keep them outward for visibility sampling
-  its_transform(triangle_set, obj_transform, true);
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: decimate: end";
-
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: Compute visibility sample points: start";
-
-  result.mesh_samples = sample_its_uniform_parallel(SeamPlacer::raycasting_visibility_samples_count,
-                                                    triangle_set);
-  result.mesh_samples_coordinate_functor = CoordinateFunctor(&result.mesh_samples.positions);
-  result.mesh_samples_tree = KDTreeIndirect<3, float, CoordinateFunctor>(result.mesh_samples_coordinate_functor,
-                                                                         result.mesh_samples.positions.size());
-
-  // The following code determines search area for random visibility samples on the mesh when calculating visibility of each perimeter point
-  // number of random samples in the given radius (area) is approximately poisson distribution
-  // to compute ideal search radius (area), we use exponential distribution (complementary distr to poisson)
-  // parameters of exponential distribution to compute area that will have with probability="probability" more than given number of samples="samples"
-  float probability = 0.9f;
-  float samples = 4;
-  float density = SeamPlacer::raycasting_visibility_samples_count / result.mesh_samples.total_area;
-  // exponential probability distrubtion function is : f(x) = P(X > x) = e^(l*x) where l is the rate parameter (computed as 1/u where u is mean value)
-  // probability that sampled area A with S samples contains more than samples count:
-  //  P(S > samples in A) = e^-(samples/(density*A));   express A:
-  float search_area = samples / (-logf(probability) * density);
-  float search_radius = sqrt(search_area / PI);
-  result.mesh_samples_radius = search_radius;
-
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: Compute visiblity sample points: end";
-  throw_if_canceled();
-
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: Mesh sample raidus: " << result.mesh_samples_radius;
-
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: build AABB tree: start";
-  auto raycasting_tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(triangle_set.vertices,
-                                                                                     triangle_set.indices);
-
-  throw_if_canceled();
-  BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: build AABB tree: end";
-  result.mesh_samples_visibility = raycast_visibility(raycasting_tree, triangle_set, result.mesh_samples,
-                                                      negative_volumes_start_index, seam_position);
-  throw_if_canceled();
-#ifdef DEBUG_FILES
-  result.debug_export(triangle_set);
-#endif
-}
-
 void gather_enforcers_blockers(GlobalModelInfo &result, const PrintObject *po) {
   BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: build AABB trees for raycasting enforcers/blockers: start";
+      << "SeamPlacer: build AABB trees for seam enforcers/blockers: start";
 
   auto obj_transform = po->trafo_centered();
 
@@ -736,7 +375,7 @@ void gather_enforcers_blockers(GlobalModelInfo &result, const PrintObject *po) {
                                                                                      result.blockers.indices);
 
   BOOST_LOG_TRIVIAL(debug)
-      << "SeamPlacer: build AABB trees for raycasting enforcers/blockers: end";
+      << "SeamPlacer: build AABB trees for seam enforcers/blockers: end";
 }
 
 struct SeamComparator {
@@ -786,12 +425,8 @@ struct SeamComparator {
     }
 
     // the penalites are kept close to range [0-1.x] however, it should not be relied upon
-    float penalty_a = a.overhang + a.visibility +
-                      angle_importance * compute_angle_penalty(a.local_ccw_angle)
-                      + distance_penalty_a;
-    float penalty_b = b.overhang + b.visibility +
-                      angle_importance * compute_angle_penalty(b.local_ccw_angle)
-                      + distance_penalty_b;
+    float penalty_a = a.overhang + angle_importance * compute_angle_penalty(a.local_ccw_angle) + distance_penalty_a;
+    float penalty_b = b.overhang + angle_importance * compute_angle_penalty(b.local_ccw_angle) + distance_penalty_b;
 
     return penalty_a < penalty_b;
   }
@@ -840,10 +475,8 @@ struct SeamComparator {
       return a.position.y() + SeamPlacer::seam_align_score_tolerance * 5.0f > b.position.y();
     }
 
-    float penalty_a = a.overhang + a.visibility
-                      + angle_importance * compute_angle_penalty(a.local_ccw_angle);
-    float penalty_b = b.overhang + b.visibility +
-                      angle_importance * compute_angle_penalty(b.local_ccw_angle);
+    float penalty_a = a.overhang + angle_importance * compute_angle_penalty(a.local_ccw_angle);
+    float penalty_b = b.overhang + angle_importance * compute_angle_penalty(b.local_ccw_angle);
 
     return penalty_a <= penalty_b || penalty_a - penalty_b < SeamPlacer::seam_align_score_tolerance;
   }
@@ -860,8 +493,6 @@ void debug_export_points(const std::vector<PrintObjectSeamData::LayerSeams> &lay
     std::string angles_file_name = debug_out_path(
         ("angles_" + std::to_string(layer_idx) + ".svg").c_str());
     SVG angles_svg { angles_file_name, bounding_box };
-    float min_vis = 0;
-    float max_vis = min_vis;
 
     float min_weight = std::numeric_limits<float>::min();
     float max_weight = min_weight;
@@ -871,17 +502,12 @@ void debug_export_points(const std::vector<PrintObjectSeamData::LayerSeams> &lay
       std::string fill = "rgb(" + std::to_string(color.x()) + "," + std::to_string(color.y()) + ","
                          + std::to_string(color.z()) + ")";
       angles_svg.draw(scaled(Vec2f(point.position.head<2>())), fill);
-      min_vis = std::min(min_vis, point.visibility);
-      max_vis = std::max(max_vis, point.visibility);
 
       min_weight = std::min(min_weight, -compute_angle_penalty(point.local_ccw_angle));
       max_weight = std::max(max_weight, -compute_angle_penalty(point.local_ccw_angle));
 
     }
 
-    std::string visiblity_file_name = debug_out_path(
-        ("visibility_" + std::to_string(layer_idx) + ".svg").c_str());
-    SVG visibility_svg { visiblity_file_name, bounding_box };
     std::string weights_file_name = debug_out_path(
         ("weight_" + std::to_string(layer_idx) + ".svg").c_str());
     SVG weight_svg { weights_file_name, bounding_box };
@@ -890,11 +516,6 @@ void debug_export_points(const std::vector<PrintObjectSeamData::LayerSeams> &lay
     SVG overhangs_svg { overhangs_file_name, bounding_box };
 
     for (const SeamCandidate &point : layers[layer_idx].points) {
-      Vec3i32 color = value_to_rgbi(min_vis, max_vis, point.visibility);
-      std::string visibility_fill = "rgb(" + std::to_string(color.x()) + "," + std::to_string(color.y()) + ","
-                                    + std::to_string(color.z()) + ")";
-      visibility_svg.draw(scaled(Vec2f(point.position.head<2>())), visibility_fill);
-
       Vec3i32 weight_color = value_to_rgbi(min_weight, max_weight,
                                          -compute_angle_penalty(point.local_ccw_angle));
       std::string weight_fill = "rgb(" + std::to_string(weight_color.x()) + "," + std::to_string(weight_color.y())
@@ -1037,22 +658,6 @@ void SeamPlacer::gather_seam_candidates(const PrintObject *po, const SeamPlacerI
                       }
                     }
   );
-}
-
-void SeamPlacer::calculate_candidates_visibility(const PrintObject *po,
-                                                 const SeamPlacerImpl::GlobalModelInfo &global_model_info) {
-  using namespace SeamPlacerImpl;
-
-  std::vector<PrintObjectSeamData::LayerSeams> &layers = m_seam_per_object[po].layers;
-  tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()),
-                    [&layers, &global_model_info](tbb::blocked_range<size_t> r) {
-                      for (size_t layer_idx = r.begin(); layer_idx < r.end(); ++layer_idx) {
-                        for (auto &perimeter_point : layers[layer_idx].points) {
-                          perimeter_point.visibility = global_model_info.calculate_point_visibility(
-                              perimeter_point.position);
-                        }
-                      }
-                    });
 }
 
 void SeamPlacer::calculate_overhangs_and_layer_embedding(const PrintObject *po) {
@@ -1437,24 +1042,13 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
       GlobalModelInfo global_model_info { };
       gather_enforcers_blockers(global_model_info, po);
       throw_if_canceled_func();
-      if (configured_seam_preference == spAligned || configured_seam_preference == spNearest || configured_seam_preference == spAlignedBack) {
-        compute_global_occlusion(global_model_info, po, throw_if_canceled_func, configured_seam_preference);
-      }
-      throw_if_canceled_func();
       BOOST_LOG_TRIVIAL(debug)
           << "SeamPlacer: gather_seam_candidates: start";
       gather_seam_candidates(po, global_model_info);
       BOOST_LOG_TRIVIAL(debug)
           << "SeamPlacer: gather_seam_candidates: end";
       throw_if_canceled_func();
-      if (configured_seam_preference == spAligned || configured_seam_preference == spNearest || configured_seam_preference == spAlignedBack) {
-        BOOST_LOG_TRIVIAL(debug)
-            << "SeamPlacer: calculate_candidates_visibility : start";
-        calculate_candidates_visibility(po, global_model_info);
-        BOOST_LOG_TRIVIAL(debug)
-            << "SeamPlacer: calculate_candidates_visibility : end";
-      }
-    } // destruction of global_model_info (large structure, no longer needed)
+    }
     throw_if_canceled_func();
     BOOST_LOG_TRIVIAL(debug)
         << "SeamPlacer: calculate_overhangs and layer embdedding : start";
