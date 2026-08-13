@@ -1,6 +1,7 @@
 #include "ClipperUtils.hpp"
 #include "Model.hpp"
 #include "Print.hpp"
+#include "SupportFootprint.hpp"
 
 #include <boost/log/trivial.hpp>
 #include <cfloat>
@@ -1431,6 +1432,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         }
         if (solid_or_modifier_differ || model_origin_translation_differ || layer_height_ranges_differ ||
             ! model_object.layer_height_profile.timestamp_matches(model_object_new.layer_height_profile)) {
+            // Geometry fundamentally changed — drop any cached support footprint.
+            model_object.support_footprint.clear();
             // The very first step (the slicing step) is invalidated. One may freely remove all associated PrintObjects.
             model_object_status.print_object_regions_status =
                 model_object_status.print_object_regions == nullptr || model_origin_translation_differ || layer_height_ranges_differ ?
@@ -1471,6 +1474,9 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                 model_object.brim_points = model_object_new.brim_points;
                 update_apply_status(this->invalidate_all_steps());
             }
+            // Keep cached support footprints across apply(); mark stale if settings drifted.
+            model_object.support_footprint = model_object_new.support_footprint;
+            mark_support_footprints_stale_if_settings_changed(model_object, this->full_print_config());
         }
         if (! solid_or_modifier_differ) {
             // Synchronize Object's config.

@@ -961,6 +961,11 @@ public:
     //BBS: Function to get m_brimMap;
     std::map<ObjectID, ExtrusionEntityCollection>&
         get_brimMap() { return m_brimMap; }
+    const std::map<ObjectID, ExtrusionEntityCollection>& get_brimMap() const { return m_brimMap; }
+    const std::map<ObjectID, ExtrusionEntityCollection>& get_supportBrimMap() const { return m_supportBrimMap; }
+
+    /// Cache per-object support+brim bed footprints onto ModelObject after a successful slice.
+    void                cache_support_footprints();
 
     // How many of PrintObject::copies() over all print objects are there?
     // If zero, then the print is empty and the print shall not be executed.

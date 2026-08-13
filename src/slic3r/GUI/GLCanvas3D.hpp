@@ -46,6 +46,7 @@ struct ThumbnailData;
 struct ThumbnailsParams;
 class ModelObject;
 class ModelInstance;
+class Model;
 struct TextInfo;
 class PrintObject;
 class Print;
@@ -680,8 +681,28 @@ public:
         friend class GLCanvas3D;
     };
 
+    /// Yellow "no parking" bed footprint overlay (object + supports + brim).
+    /// Verified = solid yellow fill pulsing; Estimated/Stale = dashed translucent outline.
+    class SupportFootprintOverlay
+    {
+        GLModel m_fill_verified;
+        GLModel m_perimeter_verified;
+        GLModel m_fill_unverified;
+        GLModel m_perimeter_unverified;
+        bool    m_visible{true};
+        bool    m_dirty{true};
+
+    public:
+        void set_visible(bool visible) { m_visible = visible; }
+        void set_dirty() { m_dirty = true; }
+        void update_from_model(const Model &model);
+        void render();
+        friend class GLCanvas3D;
+    };
+
     SequentialPrintClearance m_sequential_print_clearance;
     bool m_sequential_print_clearance_first_displacement{ true };
+    SupportFootprintOverlay m_support_footprint_overlay;
 
     struct ToolbarHighlighter
     {
@@ -1191,6 +1212,8 @@ public:
     void set_sequential_print_clearance_polygons(const Polygons& polygons, const std::vector<std::pair<Polygon, float>>& height_polygons) {
         m_sequential_print_clearance.set_polygons(polygons, height_polygons);
     }
+
+    void mark_support_footprints_dirty() { m_support_footprint_overlay.set_dirty(); }
 
     bool can_sequential_clearance_show_in_gizmo();
     void update_sequential_clearance();

@@ -5,6 +5,7 @@
 
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/SupportFootprint.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/Geometry/ConvexHull.hpp"
@@ -1018,6 +1019,113 @@ void GLCanvas3D::SequentialPrintClearance::render()
 
     shader->stop_using();
 }
+
+void GLCanvas3D::SupportFootprintOverlay::update_from_model(const Model &model)
+{
+    m_fill_verified.reset();
+    m_perimeter_verified.reset();
+    m_fill_unverified.reset();
+    m_perimeter_unverified.reset();
+
+    Polygons verified;
+    Polygons unverified;
+    const DynamicPrintConfig &global = wxGetApp().preset_bundle->full_config();
+    for (ModelObject *mo : const_cast<Model&>(model).objects) {
+        if (!mo)
+            continue;
+        // Before the first slice, show a dashed best-guess if supports/brims are enabled.
+        if (!mo->support_footprint.has_usable())
+            ensure_estimated_support_footprint(*mo, global);
+        if (!mo->support_footprint.has_usable())
+            continue;
+        for (const ModelInstance *mi : mo->instances) {
+            if (!mi || !mo->printable || !mi->printable)
+                continue;
+            Polygons world = support_footprint_world_polygons(*mo, *mi);
+            if (mo->support_footprint.is_verified())
+                append(verified, std::move(world));
+            else
+                append(unverified, std::move(world));
+        }
+    }
+
+    auto build_fill = [](const Polygons &polygons, const ColorRGBA &color, float z) {
+        GLModel model;
+        if (polygons.empty())
+            return model;
+        GLModel::Geometry fill_data;
+        fill_data.format = { GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3 };
+        fill_data.color  = color;
+        const ExPolygons polygons_union = union_ex(polygons);
+        unsigned int vertices_counter = 0;
+        for (const ExPolygon &poly : polygons_union) {
+            const std::vector<Vec3d> triangulation = triangulate_expolygon_3d(poly);
+            fill_data.reserve_vertices(fill_data.vertices_count() + triangulation.size());
+            fill_data.reserve_indices(fill_data.indices_count() + triangulation.size());
+            for (const Vec3d &v : triangulation) {
+                fill_data.add_vertex((Vec3f)(v.cast<float>() + z * Vec3f::UnitZ()));
+                ++vertices_counter;
+                if (vertices_counter % 3 == 0)
+                    fill_data.add_triangle(vertices_counter - 3, vertices_counter - 2, vertices_counter - 1);
+            }
+        }
+        model.init_from(std::move(fill_data));
+        return model;
+    };
+
+    // Slightly above the bed to avoid z-fighting with grid / sequential clearance.
+    m_fill_verified = build_fill(verified, {1.0f, 0.85f, 0.1f, 0.35f}, 0.018f);
+    m_perimeter_verified.init_from(verified, 0.03f);
+    m_fill_unverified = build_fill(unverified, {1.0f, 0.85f, 0.1f, 0.18f}, 0.016f);
+    m_perimeter_unverified.init_from(unverified, 0.028f);
+    m_dirty = false;
+}
+
+void GLCanvas3D::SupportFootprintOverlay::render()
+{
+    if (!m_visible)
+        return;
+
+    // Pulse the verified (solid) yellow "no parking" fill; keep unverified dimmer.
+    const float t = float(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() % 1600) / 1600.f;
+    const float pulse = 0.55f + 0.45f * (0.5f * (1.f + std::sin(t * 6.2831853f)));
+
+    GLShaderProgram *shader = wxGetApp().get_shader("flat");
+    if (shader == nullptr)
+        return;
+
+    shader->start_using();
+    const Camera &camera = wxGetApp().plater()->get_camera();
+    shader->set_uniform("view_model_matrix", camera.get_view_matrix());
+    shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+
+    glsafe(::glEnable(GL_DEPTH_TEST));
+    glsafe(::glDisable(GL_CULL_FACE));
+    glsafe(::glEnable(GL_BLEND));
+    glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+
+    const ColorRGBA verified_fill = {1.0f, 0.82f, 0.05f, 0.22f + 0.28f * pulse};
+    const ColorRGBA verified_edge = {1.0f, 0.75f, 0.0f, 0.55f + 0.45f * pulse};
+    const ColorRGBA stale_fill    = {1.0f, 0.9f, 0.2f, 0.12f};
+    const ColorRGBA stale_edge    = {1.0f, 0.85f, 0.0f, 0.45f};
+
+    m_fill_verified.set_color(verified_fill);
+    m_perimeter_verified.set_color(verified_edge);
+    m_fill_verified.render();
+    m_perimeter_verified.render();
+
+    m_fill_unverified.set_color(stale_fill);
+    m_perimeter_unverified.set_color(stale_edge);
+    m_fill_unverified.render();
+    m_perimeter_unverified.render();
+
+    glsafe(::glDisable(GL_BLEND));
+    glsafe(::glEnable(GL_CULL_FACE));
+    glsafe(::glDisable(GL_DEPTH_TEST));
+    shader->stop_using();
+}
+
 
 wxDEFINE_EVENT(EVT_GLCANVAS_SCHEDULE_BACKGROUND_PROCESS, SimpleEvent);
 wxDEFINE_EVENT(EVT_GLCANVAS_OBJECT_SELECT, SimpleEvent);
@@ -2092,6 +2200,18 @@ void GLCanvas3D::render(bool only_init)
     }
 
     _render_sequential_clearance();
+    // Yellow "no parking" support+brim bed footprints (cached after first slice).
+    if (m_model) {
+        // Rebuild each frame so XY moves / Z rotates keep the outline stuck to the object.
+        m_support_footprint_overlay.update_from_model(*m_model);
+        m_support_footprint_overlay.render();
+        bool any_fp = false;
+        for (const ModelObject *mo : m_model->objects) {
+            if (mo && mo->support_footprint.has_usable()) { any_fp = true; break; }
+        }
+        if (any_fp)
+            request_extra_frame();
+    }
 #if ENABLE_RENDER_SELECTION_CENTER
     _render_selection_center();
 #endif // ENABLE_RENDER_SELECTION_CENTER

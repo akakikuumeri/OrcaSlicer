@@ -300,6 +300,8 @@ set(lisbslic3r_sources
     miniz_extension.hpp
     ModelArrange.cpp
     ModelArrange.hpp
+    SupportFootprint.cpp
+    SupportFootprint.hpp
     Model.cpp
     Model.hpp
     MTUtils.hpp
