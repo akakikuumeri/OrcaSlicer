@@ -19,6 +19,7 @@
 #include "MaterialType.hpp"
 #include "Model.hpp"
 #include "format.hpp"
+#include "SupportFootprint.hpp"
 #include <float.h>
 
 #include <algorithm>
@@ -2580,6 +2581,10 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
         this->finalize_first_layer_convex_hull();
         this->set_done(psSkirtBrim);
+
+        // Cache object+support+brim bed footprints onto ModelObjects so they survive
+        // XY moves / Z rotates and feed auto-arrange + the yellow "no parking" overlay.
+        this->cache_support_footprints();
 
         if (time_cost_with_cache) {
             end_time = (long long)Slic3r::Utils::get_current_time_utc();

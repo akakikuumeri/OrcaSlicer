@@ -5,6 +5,7 @@
 
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/SupportFootprint.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/Geometry/ConvexHull.hpp"
@@ -1018,6 +1019,200 @@ void GLCanvas3D::SequentialPrintClearance::render()
 
     shader->stop_using();
 }
+
+void GLCanvas3D::SupportFootprintOverlay::update_from_model(const Model &model)
+{
+    m_band_verified.reset();
+    m_fill_verified.reset();
+    m_perimeter_verified.reset();
+    m_perimeter_contrast.reset();
+    m_band_unverified.reset();
+    m_fill_unverified.reset();
+    m_perimeter_unverified.reset();
+
+    Polygons verified;
+    Polygons unverified;
+    const DynamicPrintConfig &global = wxGetApp().preset_bundle->full_config();
+    for (ModelObject *mo : const_cast<Model&>(model).objects) {
+        if (!mo)
+            continue;
+        // Before the first slice, show a best-guess if supports/brims are enabled.
+        if (!mo->support_footprint.has_usable())
+            ensure_estimated_support_footprint(*mo, global);
+        if (!mo->support_footprint.has_usable())
+            continue;
+        for (const ModelInstance *mi : mo->instances) {
+            if (!mi || !mo->printable || !mi->printable)
+                continue;
+            Polygons world = support_footprint_world_polygons(*mo, *mi);
+            if (mo->support_footprint.is_verified())
+                append(verified, std::move(world));
+            else
+                append(unverified, std::move(world));
+        }
+    }
+
+    auto build_fill = [](const ExPolygons &expolys, const ColorRGBA &color, float z) {
+        GLModel out;
+        if (expolys.empty())
+            return out;
+        GLModel::Geometry fill_data;
+        fill_data.format = { GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3 };
+        fill_data.color  = color;
+        unsigned int vertices_counter = 0;
+        for (const ExPolygon &poly : expolys) {
+            const std::vector<Vec3d> triangulation = triangulate_expolygon_3d(poly);
+            fill_data.reserve_vertices(fill_data.vertices_count() + triangulation.size());
+            fill_data.reserve_indices(fill_data.indices_count() + triangulation.size());
+            for (const Vec3d &v : triangulation) {
+                fill_data.add_vertex((Vec3f)(v.cast<float>() + z * Vec3f::UnitZ()));
+                ++vertices_counter;
+                if (vertices_counter % 3 == 0)
+                    fill_data.add_triangle(vertices_counter - 3, vertices_counter - 2, vertices_counter - 1);
+            }
+        }
+        out.init_from(std::move(fill_data));
+        return out;
+    };
+
+    // Build a bold "no parking" band: inflate footprint outward and fill the ring.
+    // Band is intentionally wide (~6mm) so it reads clearly from any camera angle.
+    auto make_band = [](const Polygons &src) -> ExPolygons {
+        if (src.empty())
+            return {};
+        ExPolygons base = union_ex(src);
+        ExPolygons outer = offset_ex(base, scaled(6.0));
+        return diff_ex(outer, base);
+    };
+    auto make_outer_ring = [](const Polygons &src) -> Polygons {
+        if (src.empty())
+            return {};
+        ExPolygons outer = offset_ex(union_ex(src), scaled(7.5));
+        return to_polygons(outer);
+    };
+    auto make_band_outer = [](const Polygons &src) -> Polygons {
+        if (src.empty())
+            return {};
+        return to_polygons(offset_ex(union_ex(src), scaled(6.0)));
+    };
+
+    ExPolygons verified_ex   = union_ex(verified);
+    ExPolygons unverified_ex = union_ex(unverified);
+    ExPolygons verified_band = make_band(verified);
+    ExPolygons unverified_band = make_band(unverified);
+    Polygons verified_outer = make_band_outer(verified);
+    Polygons verified_contrast = make_outer_ring(verified);
+    Polygons unverified_outer = make_band_outer(unverified);
+
+    // z slightly above bed / sequential clearance to avoid z-fighting.
+    m_fill_verified = build_fill(verified_ex, {1.0f, 0.85f, 0.05f, 0.45f}, 0.020f);
+    m_band_verified = build_fill(verified_band, {1.0f, 0.75f, 0.0f, 0.70f}, 0.022f);
+    m_perimeter_verified.init_from(verified_outer, 0.035f);
+    m_perimeter_contrast.init_from(verified_contrast, 0.036f);
+
+    m_fill_unverified = build_fill(unverified_ex, {1.0f, 0.9f, 0.2f, 0.25f}, 0.018f);
+    m_band_unverified = build_fill(unverified_band, {1.0f, 0.85f, 0.1f, 0.40f}, 0.019f);
+    m_perimeter_unverified.init_from(unverified_outer, 0.032f);
+    m_dirty = false;
+}
+
+void GLCanvas3D::SupportFootprintOverlay::render()
+{
+    if (!m_visible)
+        return;
+
+    // Strong pulse so the yellow "no parking" zone is impossible to miss.
+    const float t = float(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() % 1200) / 1200.f;
+    const float pulse = 0.45f + 0.55f * (0.5f * (1.f + std::sin(t * 6.2831853f)));
+
+    const Camera &camera = wxGetApp().plater()->get_camera();
+
+    glsafe(::glEnable(GL_DEPTH_TEST));
+    glsafe(::glDisable(GL_CULL_FACE));
+    glsafe(::glEnable(GL_BLEND));
+    glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+
+    // --- Fills / bands (flat shader) ---
+    if (GLShaderProgram *shader = wxGetApp().get_shader("flat")) {
+        shader->start_using();
+        shader->set_uniform("view_model_matrix", camera.get_view_matrix());
+        shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+
+        const ColorRGBA verified_fill = {1.0f, 0.88f, 0.05f, 0.30f + 0.25f * pulse};
+        const ColorRGBA verified_band = {1.0f, 0.70f, 0.00f, 0.55f + 0.40f * pulse};
+        const ColorRGBA stale_fill    = {1.0f, 0.92f, 0.25f, 0.18f};
+        const ColorRGBA stale_band    = {1.0f, 0.80f, 0.10f, 0.35f};
+
+        m_fill_verified.set_color(verified_fill);
+        m_band_verified.set_color(verified_band);
+        m_fill_verified.render();
+        m_band_verified.render();
+
+        m_fill_unverified.set_color(stale_fill);
+        m_band_unverified.set_color(stale_band);
+        m_fill_unverified.render();
+        m_band_unverified.render();
+        shader->stop_using();
+    }
+
+    // --- Bold outlines (thick dashed lines when available) ---
+#if SLIC3R_OPENGL_ES
+    GLShaderProgram *line_shader = wxGetApp().get_shader("dashed_lines");
+#else
+    GLShaderProgram *line_shader = OpenGLManager::get_gl_info().is_core_profile()
+        ? wxGetApp().get_shader("dashed_thick_lines")
+        : wxGetApp().get_shader("flat");
+#endif
+    if (line_shader) {
+        line_shader->start_using();
+        line_shader->set_uniform("view_model_matrix", camera.get_view_matrix());
+        line_shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+#if !SLIC3R_OPENGL_ES
+        if (OpenGLManager::get_gl_info().is_core_profile()) {
+#endif
+            const std::array<int, 4> &viewport = camera.get_viewport();
+            line_shader->set_uniform("viewport_size", Vec2d(double(viewport[2]), double(viewport[3])));
+            line_shader->set_uniform("width", 3.5f);          // thick screen-space stroke
+            line_shader->set_uniform("gap_size", 0.0f);       // solid for verified
+#if !SLIC3R_OPENGL_ES
+        } else {
+            glsafe(::glLineWidth(5.0f));
+        }
+#endif
+
+        // Dark contrast rim first (slightly outside), then bright yellow edge.
+        m_perimeter_contrast.set_color({0.15f, 0.10f, 0.0f, 0.85f});
+        m_perimeter_contrast.render();
+
+        const ColorRGBA verified_edge = {1.0f, 0.85f, 0.0f, 0.75f + 0.25f * pulse};
+        m_perimeter_verified.set_color(verified_edge);
+        m_perimeter_verified.render();
+
+        // Unverified / stale: dashed look via gap_size when thick-lines shader is active.
+#if !SLIC3R_OPENGL_ES
+        if (OpenGLManager::get_gl_info().is_core_profile()) {
+            line_shader->set_uniform("gap_size", 0.6f);
+            line_shader->set_uniform("width", 2.5f);
+        } else {
+            glsafe(::glLineWidth(3.0f));
+        }
+#endif
+        m_perimeter_unverified.set_color({1.0f, 0.9f, 0.2f, 0.70f});
+        m_perimeter_unverified.render();
+
+#if !SLIC3R_OPENGL_ES
+        if (!OpenGLManager::get_gl_info().is_core_profile())
+            glsafe(::glLineWidth(1.0f));
+#endif
+        line_shader->stop_using();
+    }
+
+    glsafe(::glDisable(GL_BLEND));
+    glsafe(::glEnable(GL_CULL_FACE));
+    glsafe(::glDisable(GL_DEPTH_TEST));
+}
+
 
 wxDEFINE_EVENT(EVT_GLCANVAS_SCHEDULE_BACKGROUND_PROCESS, SimpleEvent);
 wxDEFINE_EVENT(EVT_GLCANVAS_OBJECT_SELECT, SimpleEvent);
@@ -2092,6 +2287,18 @@ void GLCanvas3D::render(bool only_init)
     }
 
     _render_sequential_clearance();
+    // Yellow "no parking" support+brim bed footprints (cached after first slice).
+    if (m_model) {
+        // Rebuild each frame so XY moves / Z rotates keep the outline stuck to the object.
+        m_support_footprint_overlay.update_from_model(*m_model);
+        m_support_footprint_overlay.render();
+        bool any_fp = false;
+        for (const ModelObject *mo : m_model->objects) {
+            if (mo && mo->support_footprint.has_usable()) { any_fp = true; break; }
+        }
+        if (any_fp)
+            request_extra_frame();
+    }
 #if ENABLE_RENDER_SELECTION_CENTER
     _render_selection_center();
 #endif // ENABLE_RENDER_SELECTION_CENTER

@@ -2,6 +2,7 @@
 
 #include <libslic3r/Model.hpp>
 #include <libslic3r/Geometry/ConvexHull.hpp>
+#include <libslic3r/ClipperUtils.hpp>
 #include <libslic3r/Print.hpp>
 #include "MTUtils.hpp"
 
@@ -124,6 +125,30 @@ ArrangePolygon get_instance_arrange_poly(ModelInstance* instance, const Slic3r::
 {
     ArrangePolygon ap = get_arrange_poly(PtrWrapper{ instance }, config);
 
+    bool used_cached_footprint = false;
+    // Prefer a cached support+brim bed footprint over the mesh hull + heuristic inflation.
+    // Geometry is already in arrange-polygon space; XY/Z are applied via translation/rotation.
+    {
+        ModelObject *obj = instance->get_object();
+        if (obj && obj->support_footprint.has_usable()) {
+            const ExPolygons &outline = obj->support_footprint.outline;
+            if (!outline.empty()) {
+                // libnest2d currently expects a convex silhouette; take convex hull of the footprint.
+                Points pts;
+                for (const ExPolygon &ep : outline)
+                    append(pts, ep.contour.points);
+                if (pts.size() >= 3) {
+                    ap.poly.contour = Geometry::convex_hull(pts);
+                    ap.poly.holes.clear();
+                    // Footprint already includes supports/brims — don't double-inflate.
+                    ap.brim_width = 0.;
+                    ap.has_tree_support = false;
+                    used_cached_footprint = true;
+                }
+            }
+        }
+    }
+
     //BBS: add temperature information
     if (config.has("curr_bed_type")) {
         ap.bed_temp = 0;
@@ -160,24 +185,25 @@ ArrangePolygon get_instance_arrange_poly(ModelInstance* instance, const Slic3r::
         ap.filament_temp_type = Print::get_compatible_filament_type(filament_temp_types);
     }
 
-    // get brim width
+    // get brim width / support inflation heuristic (skipped when a real footprint is cached)
     auto obj = instance->get_object();
 
-    ap.brim_width = 1.0;
-    // For by-layer printing, need to shrink bed a little, so the support won't go outside bed.
-    // We set it to 5mm because that's how much a normal support will grow by default.
-    // normal support 5mm, other support 22mm, no support 0mm
-    auto supp_type_ptr = obj->get_config_value<ConfigOptionBool>(config, "enable_support");
-    auto support_type_ptr = obj->get_config_value<ConfigOptionEnum<SupportType>>(config, "support_type");
-    auto support_type = support_type_ptr->value;
-    auto enable_support = supp_type_ptr->getBool();
-    int support_int = support_type_ptr->getInt();
+    if (!used_cached_footprint) {
+        ap.brim_width = 1.0;
+        // For by-layer printing, need to shrink bed a little, so the support won't go outside bed.
+        // We set it to 5mm because that's how much a normal support will grow by default.
+        // normal support 5mm, other support 22mm, no support 0mm
+        auto supp_type_ptr = obj->get_config_value<ConfigOptionBool>(config, "enable_support");
+        auto support_type_ptr = obj->get_config_value<ConfigOptionEnum<SupportType>>(config, "support_type");
+        auto support_type = support_type_ptr->value;
+        auto enable_support = supp_type_ptr->getBool();
 
-    if (enable_support && (support_type == stNormalAuto || support_type == stNormal))
-        ap.brim_width = 6.0;
-    else if (enable_support) {
-        ap.brim_width = 24.0; // 2*MAX_BRANCH_RADIUS_FIRST_LAYER
-        ap.has_tree_support = true;
+        if (enable_support && (support_type == stNormalAuto || support_type == stNormal))
+            ap.brim_width = 6.0;
+        else if (enable_support) {
+            ap.brim_width = 24.0; // 2*MAX_BRANCH_RADIUS_FIRST_LAYER
+            ap.has_tree_support = true;
+        }
     }
 
     auto size = obj->instance_convex_hull_bounding_box(instance).size();

@@ -64,6 +64,7 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/SupportFootprint.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "slic3r/Utils/CrealityPrint.hpp"
 #include "libslic3r/ClipperUtils.hpp"
@@ -10046,6 +10047,16 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
     //BBS: set the current plater's slice result to valid
     if (!this->background_process.empty())
         this->background_process.get_current_plate()->update_slice_result_valid_state(evt.success());
+
+    // Sync cached support+brim bed footprints from the Print model onto the Plater model,
+    // so arrange + the yellow overlay keep working after XY moves / setting tweaks.
+    if (evt.success() && this->printer_technology == ptFFF && this->background_process.fff_print()) {
+        sync_support_footprints_to_model(*this->background_process.fff_print(), this->model);
+        if (view3D)
+            view3D->get_canvas3d()->mark_support_footprints_dirty();
+        if (preview)
+            preview->get_canvas3d()->mark_support_footprints_dirty();
+    }
 
     //BBS: update the action button according to the current plate's status
     bool ready_to_slice = !this->partplate_list.get_curr_plate()->is_slice_result_valid();
