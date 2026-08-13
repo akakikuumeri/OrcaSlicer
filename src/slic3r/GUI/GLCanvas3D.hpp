@@ -682,11 +682,14 @@ public:
     };
 
     /// Yellow "no parking" bed footprint overlay (object + supports + brim).
-    /// Verified = solid yellow fill pulsing; Estimated/Stale = dashed translucent outline.
+    /// Verified = bold yellow band + pulsing fill; Estimated/Stale = dashed / dimmer.
     class SupportFootprintOverlay
     {
-        GLModel m_fill_verified;
-        GLModel m_perimeter_verified;
+        GLModel m_band_verified;       ///< Thick annular "no parking" band (most visible).
+        GLModel m_fill_verified;       ///< Interior fill.
+        GLModel m_perimeter_verified;  ///< Outer bold outline.
+        GLModel m_perimeter_contrast;  ///< Dark outer rim for contrast.
+        GLModel m_band_unverified;
         GLModel m_fill_unverified;
         GLModel m_perimeter_unverified;
         bool    m_visible{true};
